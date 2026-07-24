@@ -3,7 +3,6 @@
 #include <windows.h>
 #include "onnxruntime_c_api.h"
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -53,11 +52,15 @@ std::vector<float> g_ten; std::vector<uint8_t> g_mask, g_tmp, g_vis; std::vector
 std::string g_line, g_text, g_dictBlob; std::vector<uint32_t> g_dictOff;
 struct Box { int x0, y0, x1, y1; };
 struct Meta { int th, tw, rh, rw; float s; };
+std::vector<Box> g_boxes;
 
 void drop(OrtStatus* s) { if (s && g_api.ort) g_api.ort->ReleaseStatus(s); }
 void freeScratch() {
 	auto z = [](auto& v) { v.clear(); v.shrink_to_fit(); };
-	z(g_ten); z(g_mask); z(g_tmp); z(g_vis); z(g_q); z(g_line); z(g_text);
+	z(g_ten); z(g_mask); z(g_tmp); z(g_vis); z(g_q); z(g_line); z(g_text); z(g_boxes);
+}
+void zeroU8(std::vector<uint8_t>& v, size_t n) {
+	if (v.size() != n) v.assign(n, 0); else std::memset(v.data(), 0, n);
 }
 void unloadSessions() {
 	if (auto* o = g_api.ort) {
@@ -155,26 +158,34 @@ bool load() {
 	return g_ready = true;
 }
 
-// 双线性 BGR（det/rec 共用）
-__forceinline void bilin(const uint8_t* p, int w, int h, float fx, float fy, float& b, float& g, float& r) noexcept {
-	fx = std::clamp(fx, 0.f, (float)(w - 1)); fy = std::clamp(fy, 0.f, (float)(h - 1));
-	int x0 = (int)fx, y0 = (int)fy, x1 = (std::min)(x0 + 1, w - 1), y1 = (std::min)(y0 + 1, h - 1);
-	float dx = fx - x0, dy = fy - y0, ix = 1.f - dx, iy = 1.f - dy;
-	const size_t stride = (size_t)w * 4;
-	const uint8_t* a = p + (size_t)y0 * stride + (size_t)x0 * 4;
-	const uint8_t* b0 = p + (size_t)y0 * stride + (size_t)x1 * 4;
-	const uint8_t* c = p + (size_t)y1 * stride + (size_t)x0 * 4;
-	const uint8_t* d = p + (size_t)y1 * stride + (size_t)x1 * 4;
-	float w00 = ix * iy, w10 = dx * iy, w01 = ix * dy, w11 = dx * dy;
-	b = a[0]*w00+b0[0]*w10+c[0]*w01+d[0]*w11;
-	g = a[1]*w00+b0[1]*w10+c[1]*w01+d[1]*w11;
-	r = a[2]*w00+b0[2]*w10+c[2]*w01+d[2]*w11;
-}
-bool ortRun(OrtSession* sess, std::array<int64_t, 4> shape, OrtVal& hold, float*& data, int64_t* dims, size_t& dn) {
+// 行固定 y 的双线性：外层循环预算 y0/y1/dy
+struct YSamp {
+	const uint8_t *r0{}, *r1{}; float iy{}, dy{};
+	void set(const uint8_t* p, int w, int h, float fy) noexcept {
+		fy = std::clamp(fy, 0.f, (float)(h - 1));
+		int y0 = (int)fy, y1 = (std::min)(y0 + 1, h - 1);
+		dy = fy - y0; iy = 1.f - dy;
+		const size_t stride = (size_t)w * 4;
+		r0 = p + (size_t)y0 * stride; r1 = p + (size_t)y1 * stride;
+	}
+	__forceinline void x(int w, float fx, float& b, float& g, float& r) const noexcept {
+		fx = std::clamp(fx, 0.f, (float)(w - 1));
+		int x0 = (int)fx, x1 = (std::min)(x0 + 1, w - 1);
+		float dx = fx - x0, ix = 1.f - dx;
+		const uint8_t *a = r0 + (size_t)x0 * 4, *b0 = r0 + (size_t)x1 * 4;
+		const uint8_t *c = r1 + (size_t)x0 * 4, *d = r1 + (size_t)x1 * 4;
+		float w00 = ix * iy, w10 = dx * iy, w01 = ix * dy, w11 = dx * dy;
+		b = a[0]*w00+b0[0]*w10+c[0]*w01+d[0]*w11;
+		g = a[1]*w00+b0[1]*w10+c[1]*w01+d[1]*w11;
+		r = a[2]*w00+b0[2]*w10+c[2]*w01+d[2]*w11;
+	}
+};
+
+bool ortRun(OrtSession* sess, const int64_t shape[4], OrtVal& hold, float*& data, int64_t* dims, size_t& dn) {
 	OrtVal in{ g_api.ort, nullptr };
 	OrtStatus* st = g_api.ort->CreateTensorWithDataAsOrtValue(
 		g_mem, g_ten.data(), g_ten.size() * sizeof(float),
-		shape.data(), shape.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, in.put());
+		shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, in.put());
 	if (st || !in) { drop(st); return false; }
 	const char *inN[] = { kIn }, *outN[] = { kOut };
 	hold = OrtVal{ g_api.ort, nullptr };
@@ -191,7 +202,7 @@ bool ortRun(OrtSession* sess, std::array<int64_t, 4> shape, OrtVal& hold, float*
 	g_api.ort->ReleaseTensorTypeAndShapeInfo(info);
 	return true;
 }
-// rec 全像素会写满，无需先清零
+// rec 全像素写满，无需清零
 int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	if (!im || bw <= 0 || bh <= 0) return 0;
 	x0 = std::clamp(x0, 0, sw); y0 = std::clamp(y0, 0, sh);
@@ -203,10 +214,12 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	float *bp = g_ten.data(), *gp = bp + plane, *rp = gp + plane;
 	constexpr float kS = 2.f / 255.f;
 	float sx = (float)bw / recW, sy = (float)bh / kRecH;
+	YSamp ys;
 	for (int y = 0; y < kRecH; ++y) {
-		float fy = y0 + (y + .5f) * sy - .5f; size_t yo = (size_t)y * recW;
+		ys.set(im, sw, sh, y0 + (y + .5f) * sy - .5f);
+		size_t yo = (size_t)y * recW;
 		for (int x = 0; x < recW; ++x) {
-			float b, g, r; bilin(im, sw, sh, x0 + (x + .5f) * sx - .5f, fy, b, g, r);
+			float b, g, r; ys.x(sw, x0 + (x + .5f) * sx - .5f, b, g, r);
 			size_t i = yo + x; bp[i] = b * kS - 1.f; gp[i] = g * kS - 1.f; rp[i] = r * kS - 1.f;
 		}
 	}
@@ -228,8 +241,9 @@ void ctc(const float* d, int T, int C) {
 bool runRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	int recW = fillRec(im, sw, sh, x0, y0, bw, bh);
 	if (recW <= 0) { g_line.clear(); return false; }
+	const int64_t shape[4] = { 1, 3, kRecH, recW };
 	OrtVal hold; float* od{}; int64_t dims[4]{}; size_t dn{};
-	if (!ortRun(g_rec, { 1, 3, kRecH, recW }, hold, od, dims, dn) || dn < 3 || dims[1] <= 0 || dims[2] <= 0) {
+	if (!ortRun(g_rec, shape, hold, od, dims, dn) || dn < 3 || dims[1] <= 0 || dims[2] <= 0) {
 		g_line.clear(); return false;
 	}
 	ctc(od, (int)dims[1], (int)dims[2]);
@@ -244,9 +258,9 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 	int tw = ((rw + kStride - 1) / kStride) * kStride;
 	int th = ((rh + kStride - 1) / kStride) * kStride;
 	size_t plane = (size_t)th * tw;
-	// pad 区必须为 0；先整块清零再写有效区
 	g_ten.resize(plane * 3);
-	std::memset(g_ten.data(), 0, plane * 3 * sizeof(float));
+	// 无 stride pad 时整块都会写满，可跳过清零
+	if (tw != rw || th != rh) std::memset(g_ten.data(), 0, plane * 3 * sizeof(float));
 	m = { th, tw, rh, rw, s };
 	// ImageNet 归一化 CHW
 	constexpr float rM = 1.f/(255.f*.229f), gM = 1.f/(255.f*.224f), bM = 1.f/(255.f*.225f);
@@ -263,21 +277,23 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 		return m;
 	}
 	float inv = 1.f / s;
+	YSamp ys;
 	for (int y = 0; y < rh; ++y) {
-		float sy = (y + .5f) * inv - .5f; size_t yo = (size_t)y * tw;
+		ys.set(im, w, h, (y + .5f) * inv - .5f);
+		size_t yo = (size_t)y * tw;
 		for (int x = 0; x < rw; ++x) {
-			float b, g, r; bilin(im, w, h, (x + .5f) * inv - .5f, sy, b, g, r);
+			float b, g, r; ys.x(w, (x + .5f) * inv - .5f, b, g, r);
 			size_t i = yo + x; rP[i] = r*rM+rA; gP[i] = g*gM+gA; bP[i] = b*bM+bA;
 		}
 	}
 	return m;
 }
-std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int oh) {
-	std::vector<Box> boxes;
+void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int oh) {
+	g_boxes.clear();
 	int rh = (std::min)(meta.rh, mh), rw = (std::min)(meta.rw, mw);
-	if (rh <= 0 || rw <= 0 || !prob) return boxes;
+	if (rh <= 0 || rw <= 0 || !prob) return;
 	size_t n = (size_t)mh * mw;
-	g_mask.assign(n, 0); g_vis.assign(n, 0);
+	zeroU8(g_mask, n); zeroU8(g_vis, n);
 	for (int y = 0; y < rh; ++y) {
 		const float* pr = prob + (size_t)y * mw;
 		uint8_t* mr = g_mask.data() + (size_t)y * mw;
@@ -285,7 +301,7 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 	}
 	// 3×3 方形膨胀（kDilate==1）
 	static_assert(kDilate == 1, "only dilate=1 specialized");
-	g_tmp.assign(n, 0);
+	zeroU8(g_tmp, n);
 	for (int y = 0; y < rh; ++y)
 		for (int x = 0; x < rw; ++x) {
 			if (!g_mask[(size_t)y * mw + x]) continue;
@@ -297,14 +313,14 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 	g_mask.swap(g_tmp);
 
 	float inv = meta.s > 0.f ? 1.f / meta.s : 1.f;
-	g_q.clear(); g_q.reserve(1024); boxes.reserve(32);
+	g_q.clear(); g_q.reserve(1024); g_boxes.reserve(32);
 	static constexpr int dx[] = {-1,0,1,-1,1,-1,0,1}, dy[] = {-1,-1,-1,0,0,1,1,1};
 	for (int y = 0; y < rh; ++y)
 		for (int x = 0; x < rw; ++x) {
 			size_t st = (size_t)y * mw + x;
 			if (!g_mask[st] || g_vis[st]) continue;
 			int minX = x, maxX = x, minY = y, maxY = y, area = 0; float sc = 0.f;
-			g_q.assign(1, (int)st); g_vis[st] = 1;
+			g_q.clear(); g_q.push_back((int)st); g_vis[st] = 1;
 			for (size_t qi = 0; qi < g_q.size(); ++qi) {
 				int idx = g_q[qi], cy = idx / mw, cx = idx - cy * mw; ++area;
 				float p = prob[(size_t)cy * mw + cx]; if (p > 0.f) sc += p;
@@ -327,28 +343,30 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 				std::clamp((int)std::ceil((maxX + 1 + px) * inv), 0, ow),
 				std::clamp((int)std::ceil((maxY + 1 + py) * inv), 0, oh)
 			};
-			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) boxes.push_back(b);
+			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) g_boxes.push_back(b);
 		}
 	// 阅读序插入排序
-	for (size_t i = 1; i < boxes.size(); ++i) {
-		Box key = boxes[i]; int ky = (key.y0 + key.y1) / 2; size_t j = i;
+	for (size_t i = 1; i < g_boxes.size(); ++i) {
+		Box key = g_boxes[i]; int ky = (key.y0 + key.y1) / 2; size_t j = i;
 		while (j > 0) {
-			Box& p = boxes[j - 1]; int py = (p.y0 + p.y1) / 2;
+			Box& p = g_boxes[j - 1]; int py = (p.y0 + p.y1) / 2;
 			if (!(std::abs(py - ky) > 10 ? ky < py : key.x0 < p.x0)) break;
-			boxes[j] = p; --j;
+			g_boxes[j] = p; --j;
 		}
-		boxes[j] = key;
+		g_boxes[j] = key;
 	}
-	return boxes;
 }
-std::vector<Box> detect(const uint8_t* im, int w, int h) {
-	if (!g_det || !g_api.ort) return {};
+bool detect(const uint8_t* im, int w, int h) {
+	g_boxes.clear();
+	if (!g_det || !g_api.ort) return false;
 	auto meta = fillDet(im, w, h);
-	if (meta.th <= 0) return {};
+	if (meta.th <= 0) return false;
+	const int64_t shape[4] = { 1, 3, meta.th, meta.tw };
 	OrtVal hold; float* od{}; int64_t dims[4]{}; size_t dn{};
-	if (!ortRun(g_det, { 1, 3, meta.th, meta.tw }, hold, od, dims, dn) || dn < 4 || dims[2] <= 0 || dims[3] <= 0)
-		return {};
-	return fromProb(od, (int)dims[2], (int)dims[3], meta, w, h);
+	if (!ortRun(g_det, shape, hold, od, dims, dn) || dn < 4 || dims[2] <= 0 || dims[3] <= 0)
+		return false;
+	fromProb(od, (int)dims[2], (int)dims[3], meta, w, h);
+	return !g_boxes.empty();
 }
 
 } // namespace
@@ -365,7 +383,8 @@ OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	Guard lock{ g_mu };
 	if (!load()) { out.status = OcrStatus::Unavailable; return out; }
 	g_text.clear();
-	for (auto& b : detect(bgra, w, h)) {
+	detect(bgra, w, h);
+	for (auto& b : g_boxes) {
 		int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
 		if (bw < 2 || bh < 2 || !runRec(bgra, w, h, b.x0, b.y0, bw, bh) || g_line.empty()) continue;
 		if (!g_text.empty()) g_text.push_back('\n');
