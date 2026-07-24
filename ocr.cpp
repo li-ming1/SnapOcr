@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -190,6 +191,7 @@ bool ortRun(OrtSession* sess, std::array<int64_t, 4> shape, OrtVal& hold, float*
 	g_api.ort->ReleaseTensorTypeAndShapeInfo(info);
 	return true;
 }
+// rec 全像素会写满，无需先清零
 int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	if (!im || bw <= 0 || bh <= 0) return 0;
 	x0 = std::clamp(x0, 0, sw); y0 = std::clamp(y0, 0, sh);
@@ -197,7 +199,7 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	if (bw <= 0 || bh <= 0) return 0;
 	int recW = std::clamp((int)std::ceil(kRecH * (float)bw / bh), 8, kRecMaxW);
 	size_t plane = (size_t)kRecH * recW;
-	g_ten.assign(plane * 3, 0.f);
+	g_ten.resize(plane * 3);
 	float *bp = g_ten.data(), *gp = bp + plane, *rp = gp + plane;
 	constexpr float kS = 2.f / 255.f;
 	float sx = (float)bw / recW, sy = (float)bh / kRecH;
@@ -242,7 +244,9 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 	int tw = ((rw + kStride - 1) / kStride) * kStride;
 	int th = ((rh + kStride - 1) / kStride) * kStride;
 	size_t plane = (size_t)th * tw;
-	g_ten.assign(plane * 3, 0.f);
+	// pad 区必须为 0；先整块清零再写有效区
+	g_ten.resize(plane * 3);
+	std::memset(g_ten.data(), 0, plane * 3 * sizeof(float));
 	m = { th, tw, rh, rw, s };
 	// ImageNet 归一化 CHW
 	constexpr float rM = 1.f/(255.f*.229f), gM = 1.f/(255.f*.224f), bM = 1.f/(255.f*.225f);
@@ -279,30 +283,19 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 		uint8_t* mr = g_mask.data() + (size_t)y * mw;
 		for (int x = 0; x < rw; ++x) mr[x] = pr[x] > kDetT;
 	}
-	// kDilate==1：3×3 方形膨胀
-	if constexpr (kDilate == 1) {
-		g_tmp.assign(n, 0);
-		for (int y = 0; y < rh; ++y)
-			for (int x = 0; x < rw; ++x) {
-				if (!g_mask[(size_t)y * mw + x]) continue;
-				int y0 = y ? y - 1 : 0, y1 = y + 1 < rh ? y + 1 : rh - 1;
-				int x0 = x ? x - 1 : 0, x1 = x + 1 < rw ? x + 1 : rw - 1;
-				for (int ny = y0; ny <= y1; ++ny)
-					for (int nx = x0; nx <= x1; ++nx) g_tmp[(size_t)ny * mw + nx] = 1;
-			}
-		g_mask.swap(g_tmp);
-	} else if constexpr (kDilate > 0) {
-		g_tmp.assign(n, 0);
-		for (int y = 0; y < rh; ++y)
-			for (int x = 0; x < rw; ++x) {
-				if (!g_mask[(size_t)y * mw + x]) continue;
-				int y0 = (std::max)(0, y - kDilate), y1 = (std::min)(rh - 1, y + kDilate);
-				int x0 = (std::max)(0, x - kDilate), x1 = (std::min)(rw - 1, x + kDilate);
-				for (int ny = y0; ny <= y1; ++ny)
-					for (int nx = x0; nx <= x1; ++nx) g_tmp[(size_t)ny * mw + nx] = 1;
-			}
-		g_mask.swap(g_tmp);
-	}
+	// 3×3 方形膨胀（kDilate==1）
+	static_assert(kDilate == 1, "only dilate=1 specialized");
+	g_tmp.assign(n, 0);
+	for (int y = 0; y < rh; ++y)
+		for (int x = 0; x < rw; ++x) {
+			if (!g_mask[(size_t)y * mw + x]) continue;
+			int y0 = y ? y - 1 : 0, y1 = y + 1 < rh ? y + 1 : rh - 1;
+			int x0 = x ? x - 1 : 0, x1 = x + 1 < rw ? x + 1 : rw - 1;
+			for (int ny = y0; ny <= y1; ++ny)
+				for (int nx = x0; nx <= x1; ++nx) g_tmp[(size_t)ny * mw + nx] = 1;
+		}
+	g_mask.swap(g_tmp);
+
 	float inv = meta.s > 0.f ? 1.f / meta.s : 1.f;
 	g_q.clear(); g_q.reserve(1024); boxes.reserve(32);
 	static constexpr int dx[] = {-1,0,1,-1,1,-1,0,1}, dy[] = {-1,-1,-1,0,0,1,1,1};

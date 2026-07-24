@@ -10,7 +10,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -139,10 +138,10 @@ void Dim(const RECT& a) {
 	if (!d || !s) return;
 	const uint8_t* lut = g_dimLut; int st = gS.back.w;
 	for (LONG y = a.top; y < a.bottom; ++y) {
-		size_t row = (size_t)y * st;
+		auto* dr = d + (size_t)y * st; auto* sr = s + (size_t)y * st;
 		for (LONG x = a.left; x < a.right; ++x) {
-			uint32_t c = s[row + x];
-			d[row + x] = (c & 0xFF000000u)
+			uint32_t c = sr[x];
+			dr[x] = (c & 0xFF000000u)
 				| ((uint32_t)lut[(c >> 16) & 0xFF] << 16)
 				| ((uint32_t)lut[(c >> 8) & 0xFF] << 8)
 				| lut[c & 0xFF];
