@@ -149,10 +149,7 @@ void Clear(const RECT& a) {
 	auto* d = (uint32_t*)gS.back.bits; auto* s = (const uint32_t*)gS.desk.bits;
 	if (!d || !s) return;
 	size_t rb = (size_t)(a.right - a.left) * 4;
-	for (LONG y = a.top; y < a.bottom; ++y) {
-		size_t o = (size_t)y * gS.back.w + a.left;
-		std::memcpy(d + o, s + o, rb);
-	}
+	for (LONG y = a.top; y < a.bottom; ++y) { size_t o = (size_t)y * gS.back.w + a.left; std::memcpy(d + o, s + o, rb); }
 }
 void Chrome(HDC hdc, const RECT& r, HWND h) {
 	int bd = (std::max)(2, Dpi(h, 2));
@@ -193,10 +190,7 @@ void Present(HWND h) {
 	ReleaseDC(h, hdc);
 	gS.has = has; gS.last = has ? sel : RECT{};
 }
-void Tear() {
-	if (g_sel) { DestroyWindow(g_sel); g_sel = nullptr; }
-	gS.desk.reset(); gS.back.reset();
-}
+void Tear() { if (g_sel) { DestroyWindow(g_sel); g_sel = nullptr; } gS.desk.reset(); gS.back.reset(); }
 LRESULT CALLBACK SelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	switch (m) {
 	case WM_LBUTTONDOWN:
@@ -256,8 +250,7 @@ DWORD WINAPI OcrThread(void* p) {
 void OcrAsync(std::vector<uint8_t> px, int w, int h) {
 	if (g_orb) KillTimer(g_orb, kIdleUnload);
 	auto* job = new OcrJob{ std::move(px), w, h, ++g_gen };
-	if (HANDLE th = CreateThread(nullptr, 256 * 1024, OcrThread, job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr))
-		CloseHandle(th);
+	if (HANDLE th = CreateThread(nullptr, 256 * 1024, OcrThread, job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)) CloseHandle(th);
 	else delete job;
 }
 void Finish(const RECT& scr) {
@@ -390,8 +383,7 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	return DefWindowProcW(h, m, w, l);
 }
 void ShowOrb() {
-	if (!g_orb) return;
-	RECT wr; GetWindowRect(g_orb, &wr);
+	if (!g_orb) return; RECT wr; GetWindowRect(g_orb, &wr);
 	PresentOrb(g_orb, wr.left, wr.top); ShowWindow(g_orb, SW_SHOWNOACTIVATE);
 }
 void HideOrb() { if (g_orb) ShowWindow(g_orb, SW_HIDE); }

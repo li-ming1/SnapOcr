@@ -211,8 +211,7 @@ bool ortRun(OrtSession* sess, const int64_t shape[4], OrtVal& hold, float*& data
 int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	if (!im || bw <= 0 || bh <= 0) return 0;
 	x0 = std::clamp(x0, 0, sw); y0 = std::clamp(y0, 0, sh);
-	bw = (std::min)(bw, sw - x0); bh = (std::min)(bh, sh - y0);
-	if (bw <= 0 || bh <= 0) return 0;
+	bw = (std::min)(bw, sw - x0); bh = (std::min)(bh, sh - y0); if (bw <= 0 || bh <= 0) return 0;
 	int recW = std::clamp((int)std::ceil(kRecH * (float)bw / bh), 8, kRecMaxW);
 	size_t plane = (size_t)kRecH * recW;
 	g_ten.resize(plane * 3);
@@ -296,7 +295,8 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 	int rh = (std::min)(meta.rh, mh), rw = (std::min)(meta.rw, mw);
 	if (rh <= 0 || rw <= 0 || !prob) return;
 	size_t n = (size_t)mh * mw;
-	zeroU8(g_mask, n); zeroU8(g_vis, n);
+	// mask 在 rh×rw 内会被阈值整块覆盖；vis 必须清零
+	if (g_mask.size() != n) g_mask.resize(n); zeroU8(g_vis, n);
 	for (int y = 0; y < rh; ++y) {
 		const float* pr = prob + (size_t)y * mw;
 		uint8_t* mr = g_mask.data() + (size_t)y * mw;
@@ -304,14 +304,14 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 	}
 	// 可分 3×3 方形膨胀（与全核等价，kDilate==1）
 	static_assert(kDilate == 1, "only dilate=1 specialized");
-	zeroU8(g_tmp, n);
+	if (g_tmp.size() != n) g_tmp.resize(n);
 	for (int y = 0; y < rh; ++y) {
 		auto* s = g_mask.data() + (size_t)y * mw; auto* d = g_tmp.data() + (size_t)y * mw;
 		for (int x = 0; x < rw; ++x) {
 			uint8_t v = s[x]; if (x) v |= s[x - 1]; if (x + 1 < rw) v |= s[x + 1]; d[x] = v;
 		}
 	}
-	zeroU8(g_mask, n);
+	// 仅 rh×rw 会被 BFS 读，整行覆盖无需先清
 	for (int y = 0; y < rh; ++y) {
 		auto* d = g_mask.data() + (size_t)y * mw;
 		for (int x = 0; x < rw; ++x) {
@@ -324,13 +324,14 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 
 	float inv = meta.s > 0.f ? 1.f / meta.s : 1.f;
 	g_q.clear(); g_q.reserve(1024); g_boxes.reserve(32);
+	auto* mask = g_mask.data(); auto* vis = g_vis.data();
 	static constexpr int dx[] = {-1,0,1,-1,1,-1,0,1}, dy[] = {-1,-1,-1,0,0,1,1,1};
 	for (int y = 0; y < rh; ++y)
 		for (int x = 0; x < rw; ++x) {
 			size_t st = (size_t)y * mw + x;
-			if (!g_mask[st] || g_vis[st]) continue;
+			if (!mask[st] || vis[st]) continue;
 			int minX = x, maxX = x, minY = y, maxY = y, area = 0; float sc = 0.f;
-			g_q.clear(); g_q.push_back((int)st); g_vis[st] = 1;
+			g_q.clear(); g_q.push_back((int)st); vis[st] = 1;
 			for (size_t qi = 0; qi < g_q.size(); ++qi) {
 				int idx = g_q[qi], cy = idx / mw, cx = idx - cy * mw; ++area;
 				float p = prob[(size_t)cy * mw + cx]; if (p > 0.f) sc += p;
@@ -340,7 +341,7 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 					int ny = cy + dy[k], nx = cx + dx[k];
 					if ((unsigned)ny >= (unsigned)rh || (unsigned)nx >= (unsigned)rw) continue;
 					size_t ni = (size_t)ny * mw + nx;
-					if (g_mask[ni] && !g_vis[ni]) { g_vis[ni] = 1; g_q.push_back((int)ni); }
+					if (mask[ni] && !vis[ni]) { vis[ni] = 1; g_q.push_back((int)ni); }
 				}
 			}
 			if (area < kMinArea || sc / (std::max)(area, 1) < kBoxT) continue;
