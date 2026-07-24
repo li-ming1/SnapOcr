@@ -53,11 +53,14 @@ std::string g_line, g_text, g_dictBlob; std::vector<uint32_t> g_dictOff;
 struct Box { int x0, y0, x1, y1; };
 struct Meta { int th, tw, rh, rw; float s; };
 std::vector<Box> g_boxes;
+// 双线性列预计算：x0/x1/ix/dx，行内复用
+struct Col { int x0, x1; float ix, dx; };
+std::vector<Col> g_cols;
 
 void drop(OrtStatus* s) { if (s && g_api.ort) g_api.ort->ReleaseStatus(s); }
 void freeScratch() {
 	auto z = [](auto& v) { v.clear(); v.shrink_to_fit(); };
-	z(g_ten); z(g_mask); z(g_tmp); z(g_vis); z(g_q); z(g_line); z(g_text); z(g_boxes);
+	z(g_ten); z(g_mask); z(g_tmp); z(g_vis); z(g_q); z(g_line); z(g_text); z(g_boxes); z(g_cols);
 }
 void zeroU8(std::vector<uint8_t>& v, size_t n) {
 	if (v.size() != n) v.assign(n, 0); else std::memset(v.data(), 0, n);
@@ -122,14 +125,12 @@ std::string_view dictAt(int i) {
 }
 bool load() {
 	if (g_ready) return true;
-	wchar_t dir[MAX_PATH]{}, ortP[MAX_PATH]{}, detP[MAX_PATH]{}, recP[MAX_PATH]{}, keysP[MAX_PATH]{};
+	wchar_t dir[MAX_PATH]{}, p[4][MAX_PATH]{};
 	if (!exeDir(dir, MAX_PATH)) return false;
-	joinPath(ortP, MAX_PATH, dir, L"onnxruntime.dll");
-	joinPath(detP, MAX_PATH, dir, L"tiny_det.onnx");
-	joinPath(recP, MAX_PATH, dir, L"tiny_rec.onnx");
-	joinPath(keysP, MAX_PATH, dir, L"ppocr_keys.txt");
-	if (!fileOk(ortP) || !fileOk(detP) || !fileOk(recP) || !loadDict(keysP)) return false;
-	SetDllDirectoryW(dir); g_api.mod = LoadLibraryW(ortP); SetDllDirectoryW(nullptr);
+	const wchar_t* names[] = { L"onnxruntime.dll", L"tiny_det.onnx", L"tiny_rec.onnx", L"ppocr_keys.txt" };
+	for (int i = 0; i < 4; ++i) joinPath(p[i], MAX_PATH, dir, names[i]);
+	if (!fileOk(p[0]) || !fileOk(p[1]) || !fileOk(p[2]) || !loadDict(p[3])) return false;
+	SetDllDirectoryW(dir); g_api.mod = LoadLibraryW(p[0]); SetDllDirectoryW(nullptr);
 	if (!g_api.mod) return false;
 	using Fn = const OrtApiBase* (ORT_API_CALL*)();
 	auto get = reinterpret_cast<Fn>(GetProcAddress(g_api.mod, "OrtGetApiBase"));
@@ -148,38 +149,46 @@ bool load() {
 	g_api.ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC);
 	g_api.ort->DisableCpuMemArena(opts);
 	g_api.ort->DisableMemPattern(opts);
-	st = g_api.ort->CreateSession(g_env, detP, opts, &g_det);
-	if (st || !g_det) { drop(st); g_api.ort->ReleaseSessionOptions(opts); unloadSessions(); return false; }
-	st = g_api.ort->CreateSession(g_env, recP, opts, &g_rec);
-	g_api.ort->ReleaseSessionOptions(opts);
-	if (st || !g_rec) { drop(st); unloadSessions(); return false; }
+	auto fail = [&](OrtStatus* s) { drop(s); if (opts) g_api.ort->ReleaseSessionOptions(opts); unloadSessions(); return false; };
+	st = g_api.ort->CreateSession(g_env, p[1], opts, &g_det);
+	if (st || !g_det) return fail(st);
+	st = g_api.ort->CreateSession(g_env, p[2], opts, &g_rec);
+	g_api.ort->ReleaseSessionOptions(opts); opts = nullptr;
+	if (st || !g_rec) return fail(st);
 	st = g_api.ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &g_mem);
-	if (st || !g_mem) { drop(st); unloadSessions(); return false; }
+	if (st || !g_mem) return fail(st);
 	return g_ready = true;
 }
 
-// 行固定 y 的双线性：外层循环预算 y0/y1/dy
+// 行固定 y 的双线性 + 列预计算
 struct YSamp {
 	const uint8_t *r0{}, *r1{}; float iy{}, dy{};
 	void set(const uint8_t* p, int w, int h, float fy) noexcept {
 		fy = std::clamp(fy, 0.f, (float)(h - 1));
 		int y0 = (int)fy, y1 = (std::min)(y0 + 1, h - 1);
 		dy = fy - y0; iy = 1.f - dy;
-		const size_t stride = (size_t)w * 4;
-		r0 = p + (size_t)y0 * stride; r1 = p + (size_t)y1 * stride;
+		const size_t s = (size_t)w * 4;
+		r0 = p + (size_t)y0 * s; r1 = p + (size_t)y1 * s;
 	}
-	__forceinline void x(int w, float fx, float& b, float& g, float& r) const noexcept {
-		fx = std::clamp(fx, 0.f, (float)(w - 1));
-		int x0 = (int)fx, x1 = (std::min)(x0 + 1, w - 1);
-		float dx = fx - x0, ix = 1.f - dx;
-		const uint8_t *a = r0 + (size_t)x0 * 4, *b0 = r0 + (size_t)x1 * 4;
-		const uint8_t *c = r1 + (size_t)x0 * 4, *d = r1 + (size_t)x1 * 4;
-		float w00 = ix * iy, w10 = dx * iy, w01 = ix * dy, w11 = dx * dy;
-		b = a[0]*w00+b0[0]*w10+c[0]*w01+d[0]*w11;
-		g = a[1]*w00+b0[1]*w10+c[1]*w01+d[1]*w11;
-		r = a[2]*w00+b0[2]*w10+c[2]*w01+d[2]*w11;
+	__forceinline void sample(const Col& c, float& b, float& g, float& r) const noexcept {
+		const uint8_t *a = r0 + (size_t)c.x0 * 4, *b0 = r0 + (size_t)c.x1 * 4;
+		const uint8_t *c0 = r1 + (size_t)c.x0 * 4, *d = r1 + (size_t)c.x1 * 4;
+		float w00 = c.ix * iy, w10 = c.dx * iy, w01 = c.ix * dy, w11 = c.dx * dy;
+		b = a[0]*w00+b0[0]*w10+c0[0]*w01+d[0]*w11;
+		g = a[1]*w00+b0[1]*w10+c0[1]*w01+d[1]*w11;
+		r = a[2]*w00+b0[2]*w10+c0[2]*w01+d[2]*w11;
 	}
 };
+void buildCols(int n, float xBase, float sx, int sw) {
+	g_cols.resize((size_t)n);
+	const float lim = (float)(sw - 1);
+	for (int x = 0; x < n; ++x) {
+		float fx = std::clamp(xBase + (x + .5f) * sx - .5f, 0.f, lim);
+		int x0 = (int)fx, x1 = (std::min)(x0 + 1, sw - 1);
+		float dx = fx - x0;
+		g_cols[(size_t)x] = { x0, x1, 1.f - dx, dx };
+	}
+}
 
 bool ortRun(OrtSession* sess, const int64_t shape[4], OrtVal& hold, float*& data, int64_t* dims, size_t& dn) {
 	OrtVal in{ g_api.ort, nullptr };
@@ -202,7 +211,7 @@ bool ortRun(OrtSession* sess, const int64_t shape[4], OrtVal& hold, float*& data
 	g_api.ort->ReleaseTensorTypeAndShapeInfo(info);
 	return true;
 }
-// rec 全像素写满，无需清零
+// rec 全像素写满，无需清零；列权重预计算
 int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	if (!im || bw <= 0 || bh <= 0) return 0;
 	x0 = std::clamp(x0, 0, sw); y0 = std::clamp(y0, 0, sh);
@@ -214,12 +223,13 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	float *bp = g_ten.data(), *gp = bp + plane, *rp = gp + plane;
 	constexpr float kS = 2.f / 255.f;
 	float sx = (float)bw / recW, sy = (float)bh / kRecH;
+	buildCols(recW, (float)x0, sx, sw);
 	YSamp ys;
 	for (int y = 0; y < kRecH; ++y) {
 		ys.set(im, sw, sh, y0 + (y + .5f) * sy - .5f);
 		size_t yo = (size_t)y * recW;
 		for (int x = 0; x < recW; ++x) {
-			float b, g, r; ys.x(sw, x0 + (x + .5f) * sx - .5f, b, g, r);
+			float b, g, r; ys.sample(g_cols[(size_t)x], b, g, r);
 			size_t i = yo + x; bp[i] = b * kS - 1.f; gp[i] = g * kS - 1.f; rp[i] = r * kS - 1.f;
 		}
 	}
@@ -259,7 +269,7 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 	int th = ((rh + kStride - 1) / kStride) * kStride;
 	size_t plane = (size_t)th * tw;
 	g_ten.resize(plane * 3);
-	// 无 stride pad 时整块都会写满，可跳过清零
+	// 无 stride pad 时整块写满，跳过清零
 	if (tw != rw || th != rh) std::memset(g_ten.data(), 0, plane * 3 * sizeof(float));
 	m = { th, tw, rh, rw, s };
 	// ImageNet 归一化 CHW
@@ -277,12 +287,13 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 		return m;
 	}
 	float inv = 1.f / s;
+	buildCols(rw, 0.f, inv, w);
 	YSamp ys;
 	for (int y = 0; y < rh; ++y) {
 		ys.set(im, w, h, (y + .5f) * inv - .5f);
 		size_t yo = (size_t)y * tw;
 		for (int x = 0; x < rw; ++x) {
-			float b, g, r; ys.x(w, (x + .5f) * inv - .5f, b, g, r);
+			float b, g, r; ys.sample(g_cols[(size_t)x], b, g, r);
 			size_t i = yo + x; rP[i] = r*rM+rA; gP[i] = g*gM+gA; bP[i] = b*bM+bA;
 		}
 	}

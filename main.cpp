@@ -43,6 +43,7 @@ void ClipText(std::wstring_view t) {
 	} else GlobalFree(m);
 	CloseClipboard();
 }
+// 64 位写 alpha 不透明
 void Opaque(uint8_t* d, size_t n) noexcept {
 	auto* p = (uint32_t*)d; size_t c = n / 4;
 	while (c >= 2) { *(uint64_t*)p |= 0xFF000000FF000000ull; p += 2; c -= 2; }
@@ -141,10 +142,8 @@ void Dim(const RECT& a) {
 		auto* dr = d + (size_t)y * st; auto* sr = s + (size_t)y * st;
 		for (LONG x = a.left; x < a.right; ++x) {
 			uint32_t c = sr[x];
-			dr[x] = (c & 0xFF000000u)
-				| ((uint32_t)lut[(c >> 16) & 0xFF] << 16)
-				| ((uint32_t)lut[(c >> 8) & 0xFF] << 8)
-				| lut[c & 0xFF];
+			dr[x] = (c & 0xFF000000u) | ((uint32_t)lut[(c >> 16) & 0xFF] << 16)
+				| ((uint32_t)lut[(c >> 8) & 0xFF] << 8) | lut[c & 0xFF];
 		}
 	}
 }
@@ -416,15 +415,13 @@ void CreateOrb() {
 bool Reg(HINSTANCE inst) {
 	WNDCLASSEXW wc{ sizeof(wc) };
 	wc.hInstance = inst; wc.hbrBackground = nullptr;
-	wc.lpfnWndProc = OrbProc; wc.lpszClassName = kOrbCls;
-	wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.style = CS_HREDRAW | CS_VREDRAW;
-	if (!RegisterClassExW(&wc)) return false;
-	wc.lpfnWndProc = SelProc; wc.lpszClassName = kSelCls;
-	wc.hCursor = LoadCursorW(nullptr, IDC_CROSS); wc.style = 0;
-	if (!RegisterClassExW(&wc)) return false;
-	wc.lpfnWndProc = ToastProc; wc.lpszClassName = kToastCls;
-	wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-	return RegisterClassExW(&wc) != 0;
+	auto reg = [&](WNDPROC p, const wchar_t* n, HCURSOR c, UINT st) {
+		wc.lpfnWndProc = p; wc.lpszClassName = n; wc.hCursor = c; wc.style = st;
+		return RegisterClassExW(&wc) != 0;
+	};
+	return reg(OrbProc, kOrbCls, LoadCursorW(nullptr, IDC_ARROW), CS_HREDRAW | CS_VREDRAW)
+		&& reg(SelProc, kSelCls, LoadCursorW(nullptr, IDC_CROSS), 0)
+		&& reg(ToastProc, kToastCls, LoadCursorW(nullptr, IDC_ARROW), 0);
 }
 
 } // namespace
