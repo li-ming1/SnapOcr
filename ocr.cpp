@@ -1,8 +1,6 @@
-// PP-OCR tiny via ONNX Runtime — ported from SnapForge PaddleOcrBackend.
+// PP-OCR tiny (ONNX Runtime)
 #include "ocr.h"
-
 #include <windows.h>
-
 #include "onnxruntime_c_api.h"
 
 #include <algorithm>
@@ -15,785 +13,378 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
 
-struct Api {
-	HMODULE module{ nullptr };
-	const OrtApi* ort{ nullptr };
-	[[nodiscard]] bool valid() const noexcept { return module && ort; }
+constexpr int kDetMax = 960, kStride = 32, kMinArea = 12, kPad = 5;
+constexpr float kDetT = 0.3f, kBoxT = 0.4f, kPadY = 0.22f, kPadX = 0.06f;
+constexpr int kDilate = 1, kRecH = 48, kRecMaxW = 1280;
+constexpr const char *kIn = "x", *kOut = "fetch_name_0";
+
+struct Api { HMODULE mod{}; const OrtApi* ort{}; };
+struct OrtVal {
+	const OrtApi* a{}; OrtValue* v{};
+	~OrtVal() { reset(); }
+	OrtVal() = default;
+	OrtVal(const OrtApi* api, OrtValue* x) : a(api), v(x) {}
+	OrtVal(const OrtVal&) = delete;
+	OrtVal& operator=(const OrtVal&) = delete;
+	OrtVal(OrtVal&& o) noexcept : a(o.a), v(std::exchange(o.v, nullptr)) { o.a = nullptr; }
+	OrtVal& operator=(OrtVal&& o) noexcept {
+		if (this != &o) { reset(); a = o.a; v = std::exchange(o.v, nullptr); o.a = nullptr; }
+		return *this;
+	}
+	void reset() { if (v && a) a->ReleaseValue(v); v = nullptr; a = nullptr; }
+	OrtValue** put() { return &v; }
+	explicit operator bool() const { return v != nullptr; }
 };
 
-constexpr int kDetMaxSide = 960;
-constexpr int kDetStride = 32;
-constexpr float kDetThreshold = 0.3f;
-constexpr float kDetBoxScoreThresh = 0.4f;
-constexpr int kDetMinArea = 12;
-constexpr int kBoxPadBase = 5;
-constexpr float kBoxPadRatioY = 0.22f;
-constexpr float kBoxPadRatioX = 0.06f;
-constexpr int kMaskDilate = 1;
-constexpr int kRecHeight = 48;
-constexpr int kRecMaxWidth = 1280;
-constexpr int kIntraOpThreads = 2;
-constexpr const char* kInName = "x";
-constexpr const char* kOutName = "fetch_name_0";
-
-std::mutex g_mutex;
-Api g_api{};
-OrtEnv* g_env{ nullptr };
-OrtSession* g_detSession{ nullptr };
-OrtSession* g_recSession{ nullptr };
-OrtMemoryInfo* g_memoryInfo{ nullptr };
+std::mutex g_mu;
+Api g_api;
+OrtEnv* g_env{};
+OrtSession *g_det{}, *g_rec{};
+OrtMemoryInfo* g_mem{};
 std::vector<std::string> g_dict;
-bool g_loadAttempted{ false };
-bool g_loadOk{ false };
+bool g_tried{}, g_ready{};
 
-std::vector<float> g_tensorBuf;
-std::vector<uint8_t> g_mask;
-std::vector<uint8_t> g_visited;
-std::vector<int> g_queue;
-std::string g_lineBuf;
-std::string g_textBuf;
+std::vector<float> g_ten;
+std::vector<uint8_t> g_mask, g_tmp, g_vis;
+std::vector<int> g_q;
+std::string g_line, g_text;
 
-struct TextBox {
-	int x0{ 0 }, y0{ 0 }, x1{ 0 }, y1{ 0 };
-};
+struct Box { int x0, y0, x1, y1; };
+struct Bgr { float b, g, r; };
+struct Meta { int th, tw, rh, rw; float s; };
 
-[[nodiscard]] std::wstring exeDir()
-{
-	wchar_t path[MAX_PATH]{};
-	const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
-	if (n == 0 || n >= MAX_PATH) {
-		return {};
-	}
-	return std::filesystem::path{ path }.parent_path().wstring();
+void drop(OrtStatus* s) { if (s && g_api.ort) g_api.ort->ReleaseStatus(s); }
+
+void wipe() {
+	g_ten.clear(); g_mask.clear(); g_tmp.clear(); g_vis.clear();
+	g_q.clear(); g_line.clear(); g_text.clear();
 }
 
-[[nodiscard]] std::wstring utf8ToWide(std::string_view utf8)
-{
-	if (utf8.empty()) {
-		return {};
+void unload() {
+	if (auto* o = g_api.ort) {
+		if (g_mem) o->ReleaseMemoryInfo(g_mem);
+		if (g_rec) o->ReleaseSession(g_rec);
+		if (g_det) o->ReleaseSession(g_det);
+		if (g_env) o->ReleaseEnv(g_env);
 	}
-	const int need = MultiByteToWideChar(
-		CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-	if (need <= 0) {
-		return {};
-	}
-	std::wstring out(static_cast<size_t>(need), L'\0');
-	MultiByteToWideChar(
-		CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), need);
-	return out;
+	if (g_api.mod) FreeLibrary(g_api.mod);
+	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr;
+	g_ready = g_tried = false;
+	wipe();
+	g_ten.shrink_to_fit(); g_mask.shrink_to_fit(); g_tmp.shrink_to_fit();
+	g_vis.shrink_to_fit(); g_q.shrink_to_fit(); g_line.shrink_to_fit(); g_text.shrink_to_fit();
+	g_dict.clear(); g_dict.shrink_to_fit();
 }
 
-void releaseStatus(OrtStatus* status)
-{
-	if (status && g_api.ort) {
-		g_api.ort->ReleaseStatus(status);
-	}
+std::wstring exeDir() {
+	wchar_t p[MAX_PATH]{};
+	DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
+	return (!n || n >= MAX_PATH) ? L"" : std::filesystem::path{ p }.parent_path().wstring();
 }
 
-void clearScratchLocked()
-{
-	g_tensorBuf.clear();
-	g_mask.clear();
-	g_visited.clear();
-	g_queue.clear();
-	g_lineBuf.clear();
-	g_textBuf.clear();
+std::wstring toWide(std::string_view u) {
+	if (u.empty()) return {};
+	int n = MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), nullptr, 0);
+	if (n <= 0) return {};
+	std::wstring o((size_t)n, 0);
+	MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), o.data(), n);
+	return o;
 }
 
-void freeScratchLocked()
-{
-	clearScratchLocked();
-	g_tensorBuf.shrink_to_fit();
-	g_mask.shrink_to_fit();
-	g_visited.shrink_to_fit();
-	g_queue.shrink_to_fit();
-	g_lineBuf.shrink_to_fit();
-	g_textBuf.shrink_to_fit();
-}
-
-void unloadLocked()
-{
-	if (g_api.ort) {
-		if (g_memoryInfo) {
-			g_api.ort->ReleaseMemoryInfo(g_memoryInfo);
-			g_memoryInfo = nullptr;
-		}
-		if (g_recSession) {
-			g_api.ort->ReleaseSession(g_recSession);
-			g_recSession = nullptr;
-		}
-		if (g_detSession) {
-			g_api.ort->ReleaseSession(g_detSession);
-			g_detSession = nullptr;
-		}
-		if (g_env) {
-			g_api.ort->ReleaseEnv(g_env);
-			g_env = nullptr;
-		}
-	}
-	if (g_api.module) {
-		FreeLibrary(g_api.module);
-	}
-	g_api = {};
-	g_loadOk = false;
-	g_loadAttempted = false;
-	freeScratchLocked();
-}
-
-bool loadDictFromKeysFile(const std::filesystem::path& path)
-{
-	std::ifstream file(path, std::ios::binary);
-	if (!file) {
-		return false;
-	}
-	g_dict.clear();
+bool loadDict(const std::filesystem::path& path) {
+	if (!g_dict.empty()) return true;
+	std::ifstream f(path, std::ios::binary);
+	if (!f) return false;
 	g_dict.reserve(7000);
-	std::string line;
-	while (std::getline(file, line)) {
-		if (!line.empty() && line.back() == '\r') {
-			line.pop_back();
-		}
-		if (line.empty()) {
-			g_dict.emplace_back(" ");
-		}
-		else {
-			g_dict.push_back(std::move(line));
-		}
+	for (std::string line; std::getline(f, line);) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		g_dict.push_back(line.empty() ? " " : std::move(line));
 	}
 	return !g_dict.empty();
 }
 
-bool loadDict()
-{
-	if (!g_dict.empty()) {
-		return true;
-	}
-	const auto dir = exeDir();
-	if (dir.empty()) {
+bool load() {
+	if (g_tried) return g_ready;
+	g_tried = true;
+	auto dir = exeDir();
+	if (dir.empty()) return false;
+	std::filesystem::path base{ dir };
+	auto ortP = base / L"onnxruntime.dll", detP = base / L"tiny_det.onnx", recP = base / L"tiny_rec.onnx";
+	if (!std::filesystem::exists(ortP) || !std::filesystem::exists(detP)
+		|| !std::filesystem::exists(recP) || !loadDict(base / L"ppocr_keys.txt"))
 		return false;
-	}
-	return loadDictFromKeysFile(std::filesystem::path{ dir } / L"ppocr_keys.txt");
-}
-
-bool loadApiLocked()
-{
-	if (g_loadAttempted) {
-		return g_loadOk;
-	}
-	g_loadAttempted = true;
-
-	const auto dir = exeDir();
-	if (dir.empty()) {
-		return false;
-	}
-	const std::filesystem::path base{ dir };
-	const auto ortPath = base / L"onnxruntime.dll";
-	const auto detPath = base / L"tiny_det.onnx";
-	const auto recPath = base / L"tiny_rec.onnx";
-
-	if (!std::filesystem::exists(ortPath)
-		|| !std::filesystem::exists(detPath)
-		|| !std::filesystem::exists(recPath)) {
-		return false;
-	}
-	if (!loadDict()) {
-		return false;
-	}
 
 	SetDllDirectoryW(dir.c_str());
-	HMODULE mod = LoadLibraryW(ortPath.c_str());
+	g_api.mod = LoadLibraryW(ortP.c_str());
 	SetDllDirectoryW(nullptr);
-	if (!mod) {
-		return false;
-	}
-	g_api.module = mod;
+	if (!g_api.mod) return false;
 
-	using FnOrtGetApiBase = const OrtApiBase* (ORT_API_CALL*)();
-	const auto ortGetApiBase =
-		reinterpret_cast<FnOrtGetApiBase>(GetProcAddress(mod, "OrtGetApiBase"));
-	if (!ortGetApiBase) {
-		unloadLocked();
-		return false;
-	}
-	const OrtApiBase* apiBase = ortGetApiBase();
-	if (!apiBase || !apiBase->GetApi) {
-		unloadLocked();
-		return false;
-	}
-	g_api.ort = apiBase->GetApi(ORT_API_VERSION);
-	if (!g_api.ort) {
-		g_api.ort = apiBase->GetApi(1);
-	}
-	if (!g_api.ort) {
-		unloadLocked();
-		return false;
-	}
+	using Fn = const OrtApiBase* (ORT_API_CALL*)();
+	auto get = reinterpret_cast<Fn>(GetProcAddress(g_api.mod, "OrtGetApiBase"));
+	auto* ab = get ? get() : nullptr;
+	g_api.ort = ab && ab->GetApi ? ab->GetApi(ORT_API_VERSION) : nullptr;
+	if (!g_api.ort && ab) g_api.ort = ab->GetApi(1);
+	if (!g_api.ort) { unload(); return false; }
 
-	OrtStatus* status = g_api.ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "ocr", &g_env);
-	if (status || !g_env) {
-		releaseStatus(status);
-		unloadLocked();
-		return false;
-	}
+	OrtStatus* st = g_api.ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "ocr", &g_env);
+	if (st || !g_env) { drop(st); unload(); return false; }
 
-	OrtSessionOptions* opts = nullptr;
-	status = g_api.ort->CreateSessionOptions(&opts);
-	if (status || !opts) {
-		releaseStatus(status);
-		unloadLocked();
-		return false;
-	}
-
+	OrtSessionOptions* opts{};
+	st = g_api.ort->CreateSessionOptions(&opts);
+	if (st || !opts) { drop(st); unload(); return false; }
 	unsigned hc = std::thread::hardware_concurrency();
-	const int threads = static_cast<int>(
-		std::clamp(hc ? hc / 2u : 2u, 1u, static_cast<unsigned>(kIntraOpThreads)));
-	g_api.ort->SetIntraOpNumThreads(opts, threads);
+	g_api.ort->SetIntraOpNumThreads(opts, (int)std::clamp(hc ? hc / 2u : 1u, 1u, 2u));
 	g_api.ort->SetInterOpNumThreads(opts, 1);
 	g_api.ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC);
 	g_api.ort->EnableCpuMemArena(opts);
 	g_api.ort->EnableMemPattern(opts);
 
-	status = g_api.ort->CreateSession(g_env, detPath.c_str(), opts, &g_detSession);
-	if (status || !g_detSession) {
-		releaseStatus(status);
-		g_api.ort->ReleaseSessionOptions(opts);
-		unloadLocked();
-		return false;
-	}
-	status = g_api.ort->CreateSession(g_env, recPath.c_str(), opts, &g_recSession);
-	if (status || !g_recSession) {
-		releaseStatus(status);
-		g_api.ort->ReleaseSessionOptions(opts);
-		unloadLocked();
-		return false;
-	}
+	st = g_api.ort->CreateSession(g_env, detP.c_str(), opts, &g_det);
+	if (st || !g_det) { drop(st); g_api.ort->ReleaseSessionOptions(opts); unload(); return false; }
+	st = g_api.ort->CreateSession(g_env, recP.c_str(), opts, &g_rec);
 	g_api.ort->ReleaseSessionOptions(opts);
+	if (st || !g_rec) { drop(st); unload(); return false; }
 
-	status = g_api.ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &g_memoryInfo);
-	if (status || !g_memoryInfo) {
-		releaseStatus(status);
-		unloadLocked();
-		return false;
-	}
+	st = g_api.ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &g_mem);
+	if (st || !g_mem) { drop(st); unload(); return false; }
+	return g_ready = true;
+}
 
-	g_loadOk = true;
+// Bilinear BGR sample
+inline Bgr sample(const uint8_t* p, int w, int h, float fx, float fy) noexcept {
+	fx = std::clamp(fx, 0.f, (float)(w - 1));
+	fy = std::clamp(fy, 0.f, (float)(h - 1));
+	int x0 = (int)fx, y0 = (int)fy;
+	int x1 = (std::min)(x0 + 1, w - 1), y1 = (std::min)(y0 + 1, h - 1);
+	float dx = fx - x0, dy = fy - y0, ix = 1.f - dx, iy = 1.f - dy;
+	auto at = [&](int x, int y) { return p + ((size_t)y * w + x) * 4; };
+	auto *a = at(x0, y0), *b = at(x1, y0), *c = at(x0, y1), *d = at(x1, y1);
+	float w00 = ix * iy, w10 = dx * iy, w01 = ix * dy, w11 = dx * dy;
+	return { a[0]*w00+b[0]*w10+c[0]*w01+d[0]*w11,
+	         a[1]*w00+b[1]*w10+c[1]*w01+d[1]*w11,
+	         a[2]*w00+b[2]*w10+c[2]*w01+d[2]*w11 };
+}
+
+// Run session; out holds tensor for lifetime of `hold`.
+bool ortRun(OrtSession* sess, std::array<int64_t, 4> shape, OrtVal& hold, float*& data, int64_t* dims, size_t& dn) {
+	OrtVal in{ g_api.ort, nullptr };
+	OrtStatus* st = g_api.ort->CreateTensorWithDataAsOrtValue(
+		g_mem, g_ten.data(), g_ten.size() * sizeof(float),
+		shape.data(), shape.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, in.put());
+	if (st || !in) { drop(st); return false; }
+	const char *inN[] = { kIn }, *outN[] = { kOut };
+	hold = OrtVal{ g_api.ort, nullptr };
+	st = g_api.ort->Run(sess, nullptr, inN, &in.v, 1, outN, 1, hold.put());
+	in.reset();
+	if (st || !hold) { drop(st); return false; }
+	st = g_api.ort->GetTensorMutableData(hold.v, reinterpret_cast<void**>(&data));
+	if (st || !data) { drop(st); return false; }
+	OrtTensorTypeAndShapeInfo* info{};
+	st = g_api.ort->GetTensorTypeAndShape(hold.v, &info);
+	if (st || !info) { drop(st); return false; }
+	g_api.ort->GetDimensionsCount(info, &dn);
+	if (dn > 4) dn = 4;
+	g_api.ort->GetDimensions(info, dims, dn);
+	g_api.ort->ReleaseTensorTypeAndShapeInfo(info);
 	return true;
 }
 
-[[nodiscard]] inline uint8_t sampleBgraChannel(
-	const uint8_t* bgra, int srcW, int srcH, float fx, float fy, int channel)
-{
-	fx = std::clamp(fx, 0.0f, static_cast<float>(srcW - 1));
-	fy = std::clamp(fy, 0.0f, static_cast<float>(srcH - 1));
-	const int x0 = static_cast<int>(fx);
-	const int y0 = static_cast<int>(fy);
-	const int x1 = std::min(x0 + 1, srcW - 1);
-	const int y1 = std::min(y0 + 1, srcH - 1);
-	const float dx = fx - static_cast<float>(x0);
-	const float dy = fy - static_cast<float>(y0);
-	const auto at = [&](int x, int y) -> float {
-		return static_cast<float>(
-			bgra[(static_cast<size_t>(y) * static_cast<size_t>(srcW) + static_cast<size_t>(x)) * 4
-				+ static_cast<size_t>(channel)]);
-	};
-	const float v00 = at(x0, y0);
-	const float v10 = at(x1, y0);
-	const float v01 = at(x0, y1);
-	const float v11 = at(x1, y1);
-	const float v0 = v00 + (v10 - v00) * dx;
-	const float v1 = v01 + (v11 - v01) * dx;
-	return static_cast<uint8_t>(std::lround(v0 + (v1 - v0) * dy));
-}
-
-int fillRecTensorRoi(
-	const uint8_t* bgra, int srcW, int srcH,
-	int x0, int y0, int boxW, int boxH)
-{
-	if (boxW <= 0 || boxH <= 0 || !bgra) {
-		return 0;
-	}
-	x0 = std::clamp(x0, 0, srcW);
-	y0 = std::clamp(y0, 0, srcH);
-	boxW = std::min(boxW, srcW - x0);
-	boxH = std::min(boxH, srcH - y0);
-	if (boxW <= 0 || boxH <= 0) {
-		return 0;
-	}
-
-	const float aspect = static_cast<float>(boxW) / static_cast<float>(boxH);
-	int recW = static_cast<int>(std::ceil(static_cast<float>(kRecHeight) * aspect));
-	recW = std::clamp(recW, 8, kRecMaxWidth);
-
-	const size_t plane = static_cast<size_t>(kRecHeight) * static_cast<size_t>(recW);
-	g_tensorBuf.assign(plane * 3, 0.0f);
-
-	constexpr float kScale = 2.0f / 255.0f;
-	float* bPlane = g_tensorBuf.data();
-	float* gPlane = g_tensorBuf.data() + plane;
-	float* rPlane = g_tensorBuf.data() + 2 * plane;
-
-	const float scaleX = static_cast<float>(boxW) / static_cast<float>(recW);
-	const float scaleY = static_cast<float>(boxH) / static_cast<float>(kRecHeight);
-
-	for (int y = 0; y < kRecHeight; ++y) {
-		const float sy = static_cast<float>(y0) + (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
-		const size_t yOff = static_cast<size_t>(y) * static_cast<size_t>(recW);
+int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
+	if (!im || bw <= 0 || bh <= 0) return 0;
+	x0 = std::clamp(x0, 0, sw); y0 = std::clamp(y0, 0, sh);
+	bw = (std::min)(bw, sw - x0); bh = (std::min)(bh, sh - y0);
+	if (bw <= 0 || bh <= 0) return 0;
+	int recW = std::clamp((int)std::ceil(kRecH * (float)bw / bh), 8, kRecMaxW);
+	size_t plane = (size_t)kRecH * recW;
+	g_ten.assign(plane * 3, 0.f);
+	float *bp = g_ten.data(), *gp = bp + plane, *rp = gp + plane;
+	constexpr float kS = 2.f / 255.f;
+	float sx = (float)bw / recW, sy = (float)bh / kRecH;
+	for (int y = 0; y < kRecH; ++y) {
+		float fy = y0 + (y + .5f) * sy - .5f;
+		size_t yo = (size_t)y * recW;
 		for (int x = 0; x < recW; ++x) {
-			const float sx = static_cast<float>(x0) + (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
-			const size_t i = yOff + static_cast<size_t>(x);
-			const float b = sampleBgraChannel(bgra, srcW, srcH, sx, sy, 0);
-			const float g = sampleBgraChannel(bgra, srcW, srcH, sx, sy, 1);
-			const float r = sampleBgraChannel(bgra, srcW, srcH, sx, sy, 2);
-			bPlane[i] = b * kScale - 1.0f;
-			gPlane[i] = g * kScale - 1.0f;
-			rPlane[i] = r * kScale - 1.0f;
+			auto c = sample(im, sw, sh, x0 + (x + .5f) * sx - .5f, fy);
+			size_t i = yo + x;
+			bp[i] = c.b * kS - 1.f; gp[i] = c.g * kS - 1.f; rp[i] = c.r * kS - 1.f;
 		}
 	}
 	return recW;
 }
 
-void ctcDecode(const float* data, int timeSteps, int numClasses)
-{
-	g_lineBuf.clear();
-	if (!data || timeSteps <= 0 || numClasses <= 1 || g_dict.empty()) {
-		return;
+void ctc(const float* d, int T, int C) {
+	g_line.clear();
+	if (!d || T <= 0 || C <= 1 || g_dict.empty()) return;
+	g_line.reserve((size_t)T);
+	int n = (int)g_dict.size(), last = 0;
+	for (int t = 0; t < T; ++t) {
+		const float* row = d + (size_t)t * C;
+		int mi = 0; float mp = row[0];
+		for (int c = 1; c < C; ++c) if (row[c] > mp) { mp = row[c]; mi = c; }
+		if (mi && mi != last && mi <= n) g_line += g_dict[(size_t)mi - 1];
+		last = mi;
 	}
-	g_lineBuf.reserve(static_cast<size_t>(timeSteps));
-	const int dictN = static_cast<int>(g_dict.size());
-	int lastIdx = 0;
-	for (int t = 0; t < timeSteps; ++t) {
-		const float* row = data + static_cast<size_t>(t) * static_cast<size_t>(numClasses);
-		int maxIdx = 0;
-		float maxProb = row[0];
-		for (int c = 1; c < numClasses; ++c) {
-			if (row[c] > maxProb) {
-				maxProb = row[c];
-				maxIdx = c;
+}
+
+bool runRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
+	int recW = fillRec(im, sw, sh, x0, y0, bw, bh);
+	if (recW <= 0) { g_line.clear(); return false; }
+	OrtVal hold; float* od{}; int64_t dims[4]{}; size_t dn{};
+	if (!ortRun(g_rec, { 1, 3, kRecH, recW }, hold, od, dims, dn) || dn < 3 || dims[1] <= 0 || dims[2] <= 0) {
+		g_line.clear(); return false;
+	}
+	ctc(od, (int)dims[1], (int)dims[2]);
+	return !g_line.empty();
+}
+
+Meta fillDet(const uint8_t* im, int w, int h) {
+	Meta m{};
+	if (w <= 0 || h <= 0) return m;
+	int ms = (std::max)(w, h);
+	float s = ms > kDetMax ? (float)kDetMax / ms : 1.f;
+	int rw = (std::max)(1, (int)std::lround(w * s));
+	int rh = (std::max)(1, (int)std::lround(h * s));
+	int tw = ((rw + kStride - 1) / kStride) * kStride;
+	int th = ((rh + kStride - 1) / kStride) * kStride;
+	size_t plane = (size_t)th * tw;
+	g_ten.assign(plane * 3, 0.f);
+	m = { th, tw, rh, rw, s };
+
+	constexpr float rM = 1.f/(255.f*.229f), gM = 1.f/(255.f*.224f), bM = 1.f/(255.f*.225f);
+	constexpr float rA = -.485f/.229f, gA = -.456f/.224f, bA = -.406f/.225f;
+	float *rP = g_ten.data(), *gP = rP + plane, *bP = gP + plane;
+
+	// scale==1: direct path, no bilinear
+	if (s == 1.f && rw == w && rh == h) {
+		for (int y = 0; y < rh; ++y) {
+			const uint8_t* row = im + (size_t)y * w * 4;
+			size_t yo = (size_t)y * tw;
+			for (int x = 0; x < rw; ++x) {
+				const uint8_t* p = row + (size_t)x * 4;
+				size_t i = yo + x;
+				rP[i] = p[2] * rM + rA; gP[i] = p[1] * gM + gA; bP[i] = p[0] * bM + bA;
 			}
 		}
-		if (maxIdx != 0 && maxIdx != lastIdx && maxIdx <= dictN) {
-			g_lineBuf += g_dict[static_cast<size_t>(maxIdx - 1)];
-		}
-		lastIdx = maxIdx;
-	}
-}
-
-bool runRecRoi(
-	const uint8_t* bgra, int srcW, int srcH,
-	int x0, int y0, int boxW, int boxH)
-{
-	const int recW = fillRecTensorRoi(bgra, srcW, srcH, x0, y0, boxW, boxH);
-	if (recW <= 0) {
-		g_lineBuf.clear();
-		return false;
-	}
-
-	std::array<int64_t, 4> shape{ 1, 3, kRecHeight, recW };
-	OrtValue* inVal = nullptr;
-	OrtStatus* status = g_api.ort->CreateTensorWithDataAsOrtValue(
-		g_memoryInfo,
-		g_tensorBuf.data(),
-		g_tensorBuf.size() * sizeof(float),
-		shape.data(),
-		shape.size(),
-		ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-		&inVal);
-	if (status || !inVal) {
-		releaseStatus(status);
-		g_lineBuf.clear();
-		return false;
-	}
-
-	const char* inN[] = { kInName };
-	const char* outN[] = { kOutName };
-	OrtValue* outVal = nullptr;
-	status = g_api.ort->Run(g_recSession, nullptr, inN, &inVal, 1, outN, 1, &outVal);
-	g_api.ort->ReleaseValue(inVal);
-	if (status || !outVal) {
-		releaseStatus(status);
-		g_lineBuf.clear();
-		return false;
-	}
-
-	float* outData = nullptr;
-	status = g_api.ort->GetTensorMutableData(outVal, reinterpret_cast<void**>(&outData));
-	if (status || !outData) {
-		releaseStatus(status);
-		g_api.ort->ReleaseValue(outVal);
-		g_lineBuf.clear();
-		return false;
-	}
-
-	OrtTensorTypeAndShapeInfo* info = nullptr;
-	status = g_api.ort->GetTensorTypeAndShape(outVal, &info);
-	if (status || !info) {
-		releaseStatus(status);
-		g_api.ort->ReleaseValue(outVal);
-		g_lineBuf.clear();
-		return false;
-	}
-	size_t dimsN = 0;
-	g_api.ort->GetDimensionsCount(info, &dimsN);
-	std::array<int64_t, 4> dims{};
-	if (dimsN > dims.size()) {
-		dimsN = dims.size();
-	}
-	g_api.ort->GetDimensions(info, dims.data(), dimsN);
-	g_api.ort->ReleaseTensorTypeAndShapeInfo(info);
-
-	if (dimsN < 3 || dims[1] <= 0 || dims[2] <= 0) {
-		g_api.ort->ReleaseValue(outVal);
-		g_lineBuf.clear();
-		return false;
-	}
-	ctcDecode(outData, static_cast<int>(dims[1]), static_cast<int>(dims[2]));
-	g_api.ort->ReleaseValue(outVal);
-	return !g_lineBuf.empty();
-}
-
-struct DetMeta {
-	int tensorH{ 0 };
-	int tensorW{ 0 };
-	int resizedH{ 0 };
-	int resizedW{ 0 };
-	float scale{ 1.0f };
-};
-
-DetMeta fillDetTensor(const uint8_t* bgra, int w, int h)
-{
-	DetMeta m;
-	if (w <= 0 || h <= 0) {
 		return m;
 	}
-
-	const int maxSide = std::max(w, h);
-	float scale = 1.0f;
-	if (maxSide > kDetMaxSide) {
-		scale = static_cast<float>(kDetMaxSide) / static_cast<float>(maxSide);
-	}
-	const int resizedW = std::max(1, static_cast<int>(std::lround(w * scale)));
-	const int resizedH = std::max(1, static_cast<int>(std::lround(h * scale)));
-	const int tensorW = ((resizedW + kDetStride - 1) / kDetStride) * kDetStride;
-	const int tensorH = ((resizedH + kDetStride - 1) / kDetStride) * kDetStride;
-
-	const size_t plane = static_cast<size_t>(tensorH) * static_cast<size_t>(tensorW);
-	g_tensorBuf.assign(plane * 3, 0.0f);
-
-	m.tensorH = tensorH;
-	m.tensorW = tensorW;
-	m.resizedH = resizedH;
-	m.resizedW = resizedW;
-	m.scale = scale;
-
-	constexpr float kRMul = 1.0f / (255.0f * 0.229f);
-	constexpr float kGMul = 1.0f / (255.0f * 0.224f);
-	constexpr float kBMul = 1.0f / (255.0f * 0.225f);
-	constexpr float kRAdd = -0.485f / 0.229f;
-	constexpr float kGAdd = -0.456f / 0.224f;
-	constexpr float kBAdd = -0.406f / 0.225f;
-
-	float* rP = g_tensorBuf.data();
-	float* gP = g_tensorBuf.data() + plane;
-	float* bP = g_tensorBuf.data() + 2 * plane;
-
-	const float inv = (scale > 0.f) ? (1.0f / scale) : 1.0f;
-	for (int y = 0; y < resizedH; ++y) {
-		const float sy = (static_cast<float>(y) + 0.5f) * inv - 0.5f;
-		const size_t yOff = static_cast<size_t>(y) * static_cast<size_t>(tensorW);
-		for (int x = 0; x < resizedW; ++x) {
-			const float sx = (static_cast<float>(x) + 0.5f) * inv - 0.5f;
-			const size_t i = yOff + static_cast<size_t>(x);
-			const float b = sampleBgraChannel(bgra, w, h, sx, sy, 0);
-			const float g = sampleBgraChannel(bgra, w, h, sx, sy, 1);
-			const float r = sampleBgraChannel(bgra, w, h, sx, sy, 2);
-			rP[i] = r * kRMul + kRAdd;
-			gP[i] = g * kGMul + kGAdd;
-			bP[i] = b * kBMul + kBAdd;
+	float inv = 1.f / s;
+	for (int y = 0; y < rh; ++y) {
+		float sy = (y + .5f) * inv - .5f;
+		size_t yo = (size_t)y * tw;
+		for (int x = 0; x < rw; ++x) {
+			auto c = sample(im, w, h, (x + .5f) * inv - .5f, sy);
+			size_t i = yo + x;
+			rP[i] = c.r * rM + rA; gP[i] = c.g * gM + gA; bP[i] = c.b * bM + bA;
 		}
 	}
 	return m;
 }
 
-std::vector<TextBox> boxesFromProb(
-	const float* prob, int mapH, int mapW,
-	const DetMeta& meta, int origW, int origH)
-{
-	std::vector<TextBox> boxes;
-	const int rh = std::min(meta.resizedH, mapH);
-	const int rw = std::min(meta.resizedW, mapW);
-	if (rh <= 0 || rw <= 0 || !prob) {
-		return boxes;
-	}
-
-	const size_t n = static_cast<size_t>(mapH) * static_cast<size_t>(mapW);
-	g_mask.assign(n, 0);
-	g_visited.assign(n, 0);
-
+std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int oh) {
+	std::vector<Box> boxes;
+	int rh = (std::min)(meta.rh, mh), rw = (std::min)(meta.rw, mw);
+	if (rh <= 0 || rw <= 0 || !prob) return boxes;
+	size_t n = (size_t)mh * mw;
+	g_mask.assign(n, 0); g_vis.assign(n, 0);
 	for (int y = 0; y < rh; ++y) {
-		const float* row = prob + static_cast<size_t>(y) * mapW;
-		uint8_t* mrow = g_mask.data() + static_cast<size_t>(y) * mapW;
-		for (int x = 0; x < rw; ++x) {
-			mrow[x] = (row[x] > kDetThreshold) ? 1 : 0;
-		}
+		const float* pr = prob + (size_t)y * mw;
+		uint8_t* mr = g_mask.data() + (size_t)y * mw;
+		for (int x = 0; x < rw; ++x) mr[x] = pr[x] > kDetT;
 	}
-
-	if (kMaskDilate > 0) {
-		std::vector<uint8_t> dilated(n, 0);
-		for (int y = 0; y < rh; ++y) {
+	if constexpr (kDilate > 0) {
+		g_tmp.assign(n, 0);
+		for (int y = 0; y < rh; ++y)
 			for (int x = 0; x < rw; ++x) {
-				const size_t i = static_cast<size_t>(y) * mapW + x;
-				if (!g_mask[i]) {
-					continue;
-				}
-				for (int dy = -kMaskDilate; dy <= kMaskDilate; ++dy) {
-					for (int dx = -kMaskDilate; dx <= kMaskDilate; ++dx) {
-						const int ny = y + dy;
-						const int nx = x + dx;
-						if (static_cast<unsigned>(ny) >= static_cast<unsigned>(rh)
-							|| static_cast<unsigned>(nx) >= static_cast<unsigned>(rw)) {
-							continue;
-						}
-						dilated[static_cast<size_t>(ny) * mapW + nx] = 1;
-					}
-				}
+				if (!g_mask[(size_t)y * mw + x]) continue;
+				int y0 = (std::max)(0, y - kDilate), y1 = (std::min)(rh - 1, y + kDilate);
+				int x0 = (std::max)(0, x - kDilate), x1 = (std::min)(rw - 1, x + kDilate);
+				for (int ny = y0; ny <= y1; ++ny)
+					for (int nx = x0; nx <= x1; ++nx)
+						g_tmp[(size_t)ny * mw + nx] = 1;
 			}
-		}
-		g_mask.swap(dilated);
+		g_mask.swap(g_tmp);
 	}
-
-	const float invScale = (meta.scale > 0.f) ? (1.0f / meta.scale) : 1.0f;
-	g_queue.clear();
-	g_queue.reserve(1024);
-
-	for (int y = 0; y < rh; ++y) {
+	float inv = meta.s > 0.f ? 1.f / meta.s : 1.f;
+	g_q.clear(); g_q.reserve(1024); boxes.reserve(32);
+	static constexpr int dx[] = {-1,0,1,-1,1,-1,0,1}, dy[] = {-1,-1,-1,0,0,1,1,1};
+	for (int y = 0; y < rh; ++y)
 		for (int x = 0; x < rw; ++x) {
-			const size_t start = static_cast<size_t>(y) * mapW + x;
-			if (!g_mask[start] || g_visited[start]) {
-				continue;
-			}
-
-			int minX = x, maxX = x, minY = y, maxY = y;
-			int area = 0;
-			float scoreSum = 0.0f;
-			g_queue.clear();
-			g_queue.push_back(static_cast<int>(start));
-			g_visited[start] = 1;
-
-			for (size_t qi = 0; qi < g_queue.size(); ++qi) {
-				const int idx = g_queue[qi];
-				const int cy = idx / mapW;
-				const int cx = idx - cy * mapW;
+			size_t st = (size_t)y * mw + x;
+			if (!g_mask[st] || g_vis[st]) continue;
+			int minX = x, maxX = x, minY = y, maxY = y, area = 0;
+			float sc = 0.f;
+			g_q.assign(1, (int)st); g_vis[st] = 1;
+			for (size_t qi = 0; qi < g_q.size(); ++qi) {
+				int idx = g_q[qi], cy = idx / mw, cx = idx - cy * mw;
 				++area;
-				const float p = prob[static_cast<size_t>(cy) * mapW + cx];
-				if (p > 0.0f) {
-					scoreSum += p;
-				}
-				minX = std::min(minX, cx);
-				maxX = std::max(maxX, cx);
-				minY = std::min(minY, cy);
-				maxY = std::max(maxY, cy);
-
-				for (int dy = -1; dy <= 1; ++dy) {
-					for (int dx = -1; dx <= 1; ++dx) {
-						if (dx == 0 && dy == 0) {
-							continue;
-						}
-						const int ny = cy + dy;
-						const int nx = cx + dx;
-						if (static_cast<unsigned>(ny) >= static_cast<unsigned>(rh)
-							|| static_cast<unsigned>(nx) >= static_cast<unsigned>(rw)) {
-							continue;
-						}
-						const size_t ni = static_cast<size_t>(ny) * mapW + nx;
-						if (!g_mask[ni] || g_visited[ni]) {
-							continue;
-						}
-						g_visited[ni] = 1;
-						g_queue.push_back(static_cast<int>(ni));
-					}
+				float p = prob[(size_t)cy * mw + cx];
+				if (p > 0.f) sc += p;
+				minX = (std::min)(minX, cx); maxX = (std::max)(maxX, cx);
+				minY = (std::min)(minY, cy); maxY = (std::max)(maxY, cy);
+				for (int k = 0; k < 8; ++k) {
+					int ny = cy + dy[k], nx = cx + dx[k];
+					if ((unsigned)ny >= (unsigned)rh || (unsigned)nx >= (unsigned)rw) continue;
+					size_t ni = (size_t)ny * mw + nx;
+					if (g_mask[ni] && !g_vis[ni]) { g_vis[ni] = 1; g_q.push_back((int)ni); }
 				}
 			}
-
-			if (area < kDetMinArea) {
-				continue;
-			}
-			const float meanScore = scoreSum / static_cast<float>(std::max(area, 1));
-			if (meanScore < kDetBoxScoreThresh) {
-				continue;
-			}
-
-			const int boxH = maxY - minY + 1;
-			const int boxW = maxX - minX + 1;
-			const int padY = std::max(kBoxPadBase, static_cast<int>(std::lround(boxH * kBoxPadRatioY)));
-			const int padX = std::max(kBoxPadBase, static_cast<int>(std::lround(boxW * kBoxPadRatioX)));
-
-			TextBox box;
-			box.x0 = static_cast<int>(std::floor((minX - padX) * invScale));
-			box.y0 = static_cast<int>(std::floor((minY - padY) * invScale));
-			box.x1 = static_cast<int>(std::ceil((maxX + 1 + padX) * invScale));
-			box.y1 = static_cast<int>(std::ceil((maxY + 1 + padY) * invScale));
-			box.x0 = std::clamp(box.x0, 0, origW);
-			box.y0 = std::clamp(box.y0, 0, origH);
-			box.x1 = std::clamp(box.x1, 0, origW);
-			box.y1 = std::clamp(box.y1, 0, origH);
-			if (box.x1 - box.x0 >= 2 && box.y1 - box.y0 >= 2) {
-				boxes.push_back(box);
-			}
+			if (area < kMinArea || sc / (std::max)(area, 1) < kBoxT) continue;
+			int bh = maxY - minY + 1, bw = maxX - minX + 1;
+			int py = (std::max)(kPad, (int)std::lround(bh * kPadY));
+			int px = (std::max)(kPad, (int)std::lround(bw * kPadX));
+			Box b{
+				std::clamp((int)std::floor((minX - px) * inv), 0, ow),
+				std::clamp((int)std::floor((minY - py) * inv), 0, oh),
+				std::clamp((int)std::ceil((maxX + 1 + px) * inv), 0, ow),
+				std::clamp((int)std::ceil((maxY + 1 + py) * inv), 0, oh)
+			};
+			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) boxes.push_back(b);
 		}
-	}
-
-	std::sort(boxes.begin(), boxes.end(), [](const TextBox& a, const TextBox& b) {
-		const int ay = (a.y0 + a.y1) / 2;
-		const int by = (b.y0 + b.y1) / 2;
-		if (std::abs(ay - by) > 10) {
-			return ay < by;
-		}
-		return a.x0 < b.x0;
+	std::sort(boxes.begin(), boxes.end(), [](const Box& a, const Box& b) {
+		int ay = (a.y0 + a.y1) / 2, by = (b.y0 + b.y1) / 2;
+		return std::abs(ay - by) > 10 ? ay < by : a.x0 < b.x0;
 	});
 	return boxes;
 }
 
-std::vector<TextBox> detectBoxes(const uint8_t* bgra, int w, int h)
-{
-	std::vector<TextBox> none;
-	if (!g_detSession || !g_api.ort) {
-		return none;
-	}
-
-	const DetMeta meta = fillDetTensor(bgra, w, h);
-	if (meta.tensorH <= 0) {
-		return none;
-	}
-
-	std::array<int64_t, 4> shape{ 1, 3, meta.tensorH, meta.tensorW };
-	OrtValue* inVal = nullptr;
-	OrtStatus* status = g_api.ort->CreateTensorWithDataAsOrtValue(
-		g_memoryInfo,
-		g_tensorBuf.data(),
-		g_tensorBuf.size() * sizeof(float),
-		shape.data(),
-		shape.size(),
-		ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-		&inVal);
-	if (status || !inVal) {
-		releaseStatus(status);
-		return none;
-	}
-
-	const char* inN[] = { kInName };
-	const char* outN[] = { kOutName };
-	OrtValue* outVal = nullptr;
-	status = g_api.ort->Run(g_detSession, nullptr, inN, &inVal, 1, outN, 1, &outVal);
-	g_api.ort->ReleaseValue(inVal);
-	if (status || !outVal) {
-		releaseStatus(status);
-		return none;
-	}
-
-	float* outData = nullptr;
-	status = g_api.ort->GetTensorMutableData(outVal, reinterpret_cast<void**>(&outData));
-	if (status || !outData) {
-		releaseStatus(status);
-		g_api.ort->ReleaseValue(outVal);
-		return none;
-	}
-
-	OrtTensorTypeAndShapeInfo* info = nullptr;
-	status = g_api.ort->GetTensorTypeAndShape(outVal, &info);
-	if (status || !info) {
-		releaseStatus(status);
-		g_api.ort->ReleaseValue(outVal);
-		return none;
-	}
-	size_t dimsN = 0;
-	g_api.ort->GetDimensionsCount(info, &dimsN);
-	std::array<int64_t, 4> dims{};
-	if (dimsN > dims.size()) {
-		dimsN = dims.size();
-	}
-	g_api.ort->GetDimensions(info, dims.data(), dimsN);
-	g_api.ort->ReleaseTensorTypeAndShapeInfo(info);
-
-	if (dimsN < 4 || dims[2] <= 0 || dims[3] <= 0) {
-		g_api.ort->ReleaseValue(outVal);
-		return none;
-	}
-
-	auto boxes = boxesFromProb(
-		outData,
-		static_cast<int>(dims[2]),
-		static_cast<int>(dims[3]),
-		meta, w, h);
-	g_api.ort->ReleaseValue(outVal);
-	return boxes;
+std::vector<Box> detect(const uint8_t* im, int w, int h) {
+	if (!g_det || !g_api.ort) return {};
+	auto meta = fillDet(im, w, h);
+	if (meta.th <= 0) return {};
+	OrtVal hold; float* od{}; int64_t dims[4]{}; size_t dn{};
+	if (!ortRun(g_det, { 1, 3, meta.th, meta.tw }, hold, od, dims, dn) || dn < 4 || dims[2] <= 0 || dims[3] <= 0)
+		return {};
+	return fromProb(od, (int)dims[2], (int)dims[3], meta, w, h);
 }
 
 } // namespace
 
-void OcrShutdown()
-{
-	std::lock_guard lock{ g_mutex };
-	unloadLocked();
-}
+void OcrShutdown() { std::lock_guard lock{ g_mu }; unload(); }
 
-OcrResult RecognizeBgra(int w, int h, const std::uint8_t* bgra, std::size_t bytes)
-{
+OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	OcrResult out;
-	if (w <= 0 || h <= 0 || !bgra) {
-		out.status = OcrStatus::Failed;
-		return out;
+	if (w <= 0 || h <= 0 || !bgra || bytes < (size_t)w * h * 4) {
+		out.status = OcrStatus::Failed; return out;
 	}
-	const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
-	if (bytes < need) {
-		out.status = OcrStatus::Failed;
-		return out;
+	std::lock_guard lock{ g_mu };
+	if (!load()) { out.status = OcrStatus::Unavailable; return out; }
+	g_text.clear();
+	for (auto& b : detect(bgra, w, h)) {
+		int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+		if (bw < 2 || bh < 2 || !runRec(bgra, w, h, b.x0, b.y0, bw, bh) || g_line.empty()) continue;
+		if (!g_text.empty()) g_text.push_back('\n');
+		g_text += g_line;
 	}
-
-	std::lock_guard lock{ g_mutex };
-	if (!loadApiLocked()) {
-		out.status = OcrStatus::Unavailable;
-		return out;
-	}
-
-	g_textBuf.clear();
-	const uint8_t* px = bgra;
-
-	std::vector<TextBox> boxes = detectBoxes(px, w, h);
-	if (!boxes.empty()) {
-		g_textBuf.reserve(boxes.size() * 16);
-		for (const auto& b : boxes) {
-			const int bw = b.x1 - b.x0;
-			const int bh = b.y1 - b.y0;
-			if (bw < 2 || bh < 2) {
-				continue;
-			}
-			if (!runRecRoi(px, w, h, b.x0, b.y0, bw, bh) || g_lineBuf.empty()) {
-				continue;
-			}
-			if (!g_textBuf.empty()) {
-				g_textBuf.push_back('\n');
-			}
-			g_textBuf += g_lineBuf;
-		}
-	}
-
-	if (g_textBuf.empty()) {
-		if (runRecRoi(px, w, h, 0, 0, w, h) && !g_lineBuf.empty()) {
-			g_textBuf = g_lineBuf;
-		}
-	}
-
-	if (g_textBuf.empty()) {
-		clearScratchLocked();
-		out.status = OcrStatus::Empty;
-		return out;
-	}
+	if (g_text.empty() && runRec(bgra, w, h, 0, 0, w, h) && !g_line.empty())
+		g_text = g_line;
+	if (g_text.empty()) { wipe(); out.status = OcrStatus::Empty; return out; }
 	out.status = OcrStatus::Ok;
-	out.text = utf8ToWide(g_textBuf);
-	clearScratchLocked();
+	out.text = toWide(g_text);
+	wipe();
 	return out;
 }
