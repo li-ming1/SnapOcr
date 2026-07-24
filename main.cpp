@@ -34,8 +34,7 @@ void CenterNear(HWND h, int w, int ht) {
 void ClipText(std::wstring_view t) {
 	if (!OpenClipboard(nullptr)) return;
 	EmptyClipboard();
-	size_t n = (t.size() + 1) * sizeof(wchar_t);
-	HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, n);
+	HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
 	if (!m) { CloseClipboard(); return; }
 	if (void* p = GlobalLock(m)) {
 		std::memcpy(p, t.data(), t.size() * sizeof(wchar_t));
@@ -113,8 +112,7 @@ void Toast(const wchar_t* t) {
 		SetLayeredWindowAttributes(g_toast, 0, 230, LWA_ALPHA);
 	}
 	SetWindowLongPtrW(g_toast, GWLP_USERDATA, (LONG_PTR)t);
-	HDC hdc = GetDC(g_toast); SIZE sz{};
-	GetTextExtentPoint32W(hdc, t, (int)wcslen(t), &sz); ReleaseDC(g_toast, hdc);
+	HDC hdc = GetDC(g_toast); SIZE sz{}; GetTextExtentPoint32W(hdc, t, (int)wcslen(t), &sz); ReleaseDC(g_toast, hdc);
 	CenterNear(g_toast, sz.cx + Dpi(g_toast, 28), sz.cy + Dpi(g_toast, 16));
 	InvalidateRect(g_toast, nullptr, TRUE); SetTimer(g_toast, kTimer, 1800, nullptr);
 }
@@ -242,8 +240,7 @@ void StartSel() {
 	g_sel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kSelCls, L"", WS_POPUP,
 		vx, vy, vw, vh, nullptr, nullptr, g_inst, nullptr);
 	Dim({ 0, 0, gS.back.w, gS.back.h });
-	ShowWindow(g_sel, SW_SHOW); UpdateWindow(g_sel);
-	SetForegroundWindow(g_sel); SetFocus(g_sel);
+	ShowWindow(g_sel, SW_SHOW); UpdateWindow(g_sel); SetForegroundWindow(g_sel); SetFocus(g_sel);
 }
 void Cancel() { Tear(); ShowOrb(); }
 
@@ -274,10 +271,8 @@ void Finish(const RECT& scr) {
 		for (int y = 0; y < h; ++y) { std::memcpy(dst, row, rb); dst += rb; row += ss; }
 		Opaque(px.data(), px.size()); ok = true;
 	}
-	Tear();
-	if (!ok) { Sleep(30); ok = Capture(scr, px, w, h); }
-	ShowOrb();
-	if (!ok) Toast(L"OCR 识别失败"); else OcrAsync(std::move(px), w, h);
+	Tear(); if (!ok) { Sleep(30); ok = Capture(scr, px, w, h); }
+	ShowOrb(); if (!ok) Toast(L"OCR 识别失败"); else OcrAsync(std::move(px), w, h);
 }
 
 struct Orb { bool drag{}, moved{}; POINT d0{}, w0{}; int size{ 52 }; Dib dib; bool ready{}; } gO;
@@ -287,10 +282,10 @@ void BlendText(uint8_t* px, const uint8_t* tp, int n) {
 		size_t o = (size_t)i * 4;
 		unsigned lum = tp[o] | tp[o + 1] | tp[o + 2];
 		if (!lum || !px[o + 3]) continue;
-		unsigned ta = (std::min)(255u, lum), oa = px[o + 3], inv = 255 - ta;
-		px[o] = (uint8_t)((ta * ta + px[o] * inv) / 255);
-		px[o + 1] = (uint8_t)((ta * ta + px[o + 1] * inv) / 255);
-		px[o + 2] = (uint8_t)((ta * ta + px[o + 2] * inv) / 255);
+		unsigned ta = (std::min)(255u, lum), oa = px[o + 3], inv = 255 - ta, t2 = ta * ta;
+		px[o] = (uint8_t)((t2 + px[o] * inv) / 255);
+		px[o + 1] = (uint8_t)((t2 + px[o + 1] * inv) / 255);
+		px[o + 2] = (uint8_t)((t2 + px[o + 2] * inv) / 255);
 		px[o + 3] = (uint8_t)(ta + oa * inv / 255);
 	}
 }
@@ -336,11 +331,10 @@ void PresentOrb(HWND h, int x, int y) {
 }
 void Snap(HWND h) {
 	RECT wr; GetWindowRect(h, &wr);
-	int w = wr.right - wr.left, ht = wr.bottom - wr.top;
+	int w = wr.right - wr.left, ht = wr.bottom - wr.top, x = wr.left, y = wr.top, m = Dpi(h, 4), half = w / 2;
 	MONITORINFO mi{ sizeof(mi) };
 	GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
 	const RECT& wa = mi.rcWork;
-	int x = wr.left, y = wr.top, m = Dpi(h, 4), half = w / 2;
 	if (x + half < wa.left + half) x = wa.left - half + m;
 	else if (x + half > wa.right - half) x = wa.right - half - m;
 	if (y < wa.top + m) y = wa.top + m;
@@ -380,10 +374,7 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	case kDone: {
 		auto* r = (OcrResult*)l;
 		if (r) {
-			if ((uint32_t)w == g_gen.load()) {
-				if (r->status == OcrStatus::Ok) ClipText(r->text);
-				OcrToast(r->status);
-			}
+			if ((uint32_t)w == g_gen.load()) { if (r->status == OcrStatus::Ok) ClipText(r->text); OcrToast(r->status); }
 			delete r;
 		}
 		if (g_orb) SetTimer(g_orb, kIdleUnload, kIdleMs, nullptr);
@@ -432,9 +423,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 	if (!Reg(inst)) return 1;
 	CreateOrb();
 	MSG msg{};
-	while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-		TranslateMessage(&msg); DispatchMessageW(&msg);
-	}
+	while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 	if (g_sel) DestroyWindow(g_sel);
 	if (g_toast) DestroyWindow(g_toast);
 	OcrShutdown();

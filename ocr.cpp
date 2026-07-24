@@ -73,8 +73,7 @@ void unloadSessions() {
 		if (g_env) o->ReleaseEnv(g_env);
 	}
 	if (g_api.mod) FreeLibrary(g_api.mod);
-	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr; g_ready = false;
-	freeScratch();
+	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr; g_ready = false; freeScratch();
 }
 bool exeDir(wchar_t* o, size_t c) {
 	DWORD n = GetModuleFileNameW(nullptr, o, (DWORD)c);
@@ -115,8 +114,7 @@ bool loadDict(const wchar_t* path) {
 		size_t len = j - i; if (len && raw[i + len - 1] == '\r') --len;
 		g_dictOff.push_back((uint32_t)g_dictBlob.size());
 		if (!len) g_dictBlob.push_back(' '); else g_dictBlob.append(raw.data() + i, len);
-		g_dictBlob.push_back(0);
-		i = j < raw.size() ? j + 1 : j;
+		g_dictBlob.push_back(0); i = j < raw.size() ? j + 1 : j;
 	}
 	return !g_dictOff.empty();
 }
@@ -184,9 +182,8 @@ void buildCols(int n, float xBase, float sx, int sw) {
 	const float lim = (float)(sw - 1);
 	for (int x = 0; x < n; ++x) {
 		float fx = std::clamp(xBase + (x + .5f) * sx - .5f, 0.f, lim);
-		int x0 = (int)fx, x1 = (std::min)(x0 + 1, sw - 1);
-		float dx = fx - x0;
-		g_cols[(size_t)x] = { x0, x1, 1.f - dx, dx };
+		int x0 = (int)fx; float dx = fx - x0;
+		g_cols[(size_t)x] = { x0, (std::min)(x0 + 1, sw - 1), 1.f - dx, dx };
 	}
 }
 
@@ -199,8 +196,7 @@ bool ortRun(OrtSession* sess, const int64_t shape[4], OrtVal& hold, float*& data
 	const char *inN[] = { kIn }, *outN[] = { kOut };
 	hold = OrtVal{ g_api.ort, nullptr };
 	st = g_api.ort->Run(sess, nullptr, inN, &in.v, 1, outN, 1, hold.put());
-	in.reset();
-	if (st || !hold) { drop(st); return false; }
+	in.reset(); if (st || !hold) { drop(st); return false; }
 	st = g_api.ort->GetTensorMutableData(hold.v, reinterpret_cast<void**>(&data));
 	if (st || !data) { drop(st); return false; }
 	OrtTensorTypeAndShapeInfo* info{};
@@ -236,8 +232,7 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	return recW;
 }
 void ctc(const float* d, int T, int C) {
-	g_line.clear();
-	if (!d || T <= 0 || C <= 1 || g_dictOff.empty()) return;
+	g_line.clear(); if (!d || T <= 0 || C <= 1 || g_dictOff.empty()) return;
 	g_line.reserve((size_t)T);
 	int n = (int)g_dictOff.size(), last = 0;
 	for (int t = 0; t < T; ++t) {
@@ -256,17 +251,14 @@ bool runRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	if (!ortRun(g_rec, shape, hold, od, dims, dn) || dn < 3 || dims[1] <= 0 || dims[2] <= 0) {
 		g_line.clear(); return false;
 	}
-	ctc(od, (int)dims[1], (int)dims[2]);
-	return !g_line.empty();
+	ctc(od, (int)dims[1], (int)dims[2]); return !g_line.empty();
 }
 Meta fillDet(const uint8_t* im, int w, int h) {
 	Meta m{}; if (w <= 0 || h <= 0) return m;
 	int ms = (std::max)(w, h);
 	float s = ms > kDetMax ? (float)kDetMax / ms : 1.f;
-	int rw = (std::max)(1, (int)std::lround(w * s));
-	int rh = (std::max)(1, (int)std::lround(h * s));
-	int tw = ((rw + kStride - 1) / kStride) * kStride;
-	int th = ((rh + kStride - 1) / kStride) * kStride;
+	int rw = (std::max)(1, (int)std::lround(w * s)), rh = (std::max)(1, (int)std::lround(h * s));
+	int tw = ((rw + kStride - 1) / kStride) * kStride, th = ((rh + kStride - 1) / kStride) * kStride;
 	size_t plane = (size_t)th * tw;
 	g_ten.resize(plane * 3);
 	// 无 stride pad 时整块写满，跳过清零
@@ -310,18 +302,25 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 		uint8_t* mr = g_mask.data() + (size_t)y * mw;
 		for (int x = 0; x < rw; ++x) mr[x] = pr[x] > kDetT;
 	}
-	// 3×3 方形膨胀（kDilate==1）
+	// 可分 3×3 方形膨胀（与全核等价，kDilate==1）
 	static_assert(kDilate == 1, "only dilate=1 specialized");
 	zeroU8(g_tmp, n);
-	for (int y = 0; y < rh; ++y)
+	for (int y = 0; y < rh; ++y) {
+		auto* s = g_mask.data() + (size_t)y * mw; auto* d = g_tmp.data() + (size_t)y * mw;
 		for (int x = 0; x < rw; ++x) {
-			if (!g_mask[(size_t)y * mw + x]) continue;
-			int y0 = y ? y - 1 : 0, y1 = y + 1 < rh ? y + 1 : rh - 1;
-			int x0 = x ? x - 1 : 0, x1 = x + 1 < rw ? x + 1 : rw - 1;
-			for (int ny = y0; ny <= y1; ++ny)
-				for (int nx = x0; nx <= x1; ++nx) g_tmp[(size_t)ny * mw + nx] = 1;
+			uint8_t v = s[x]; if (x) v |= s[x - 1]; if (x + 1 < rw) v |= s[x + 1]; d[x] = v;
 		}
-	g_mask.swap(g_tmp);
+	}
+	zeroU8(g_mask, n);
+	for (int y = 0; y < rh; ++y) {
+		auto* d = g_mask.data() + (size_t)y * mw;
+		for (int x = 0; x < rw; ++x) {
+			uint8_t v = g_tmp[(size_t)y * mw + x];
+			if (y) v |= g_tmp[(size_t)(y - 1) * mw + x];
+			if (y + 1 < rh) v |= g_tmp[(size_t)(y + 1) * mw + x];
+			d[x] = v;
+		}
+	}
 
 	float inv = meta.s > 0.f ? 1.f / meta.s : 1.f;
 	g_q.clear(); g_q.reserve(1024); g_boxes.reserve(32);
@@ -348,12 +347,10 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 			int bh = maxY - minY + 1, bw = maxX - minX + 1;
 			int py = (std::max)(kPad, (int)std::lround(bh * kPadY));
 			int px = (std::max)(kPad, (int)std::lround(bw * kPadX));
-			Box b{
-				std::clamp((int)std::floor((minX - px) * inv), 0, ow),
+			Box b{ std::clamp((int)std::floor((minX - px) * inv), 0, ow),
 				std::clamp((int)std::floor((minY - py) * inv), 0, oh),
 				std::clamp((int)std::ceil((maxX + 1 + px) * inv), 0, ow),
-				std::clamp((int)std::ceil((maxY + 1 + py) * inv), 0, oh)
-			};
+				std::clamp((int)std::ceil((maxY + 1 + py) * inv), 0, oh) };
 			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) g_boxes.push_back(b);
 		}
 	// 阅读序插入排序
@@ -368,14 +365,11 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 	}
 }
 bool detect(const uint8_t* im, int w, int h) {
-	g_boxes.clear();
-	if (!g_det || !g_api.ort) return false;
-	auto meta = fillDet(im, w, h);
-	if (meta.th <= 0) return false;
+	g_boxes.clear(); if (!g_det || !g_api.ort) return false;
+	auto meta = fillDet(im, w, h); if (meta.th <= 0) return false;
 	const int64_t shape[4] = { 1, 3, meta.th, meta.tw };
 	OrtVal hold; float* od{}; int64_t dims[4]{}; size_t dn{};
-	if (!ortRun(g_det, shape, hold, od, dims, dn) || dn < 4 || dims[2] <= 0 || dims[3] <= 0)
-		return false;
+	if (!ortRun(g_det, shape, hold, od, dims, dn) || dn < 4 || dims[2] <= 0 || dims[3] <= 0) return false;
 	fromProb(od, (int)dims[2], (int)dims[3], meta, w, h);
 	return !g_boxes.empty();
 }
@@ -393,8 +387,7 @@ OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	if (w <= 0 || h <= 0 || !bgra || bytes < (size_t)w * h * 4) { out.status = OcrStatus::Failed; return out; }
 	Guard lock{ g_mu };
 	if (!load()) { out.status = OcrStatus::Unavailable; return out; }
-	g_text.clear();
-	detect(bgra, w, h);
+	g_text.clear(); detect(bgra, w, h);
 	for (auto& b : g_boxes) {
 		int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
 		if (bw < 2 || bh < 2 || !runRec(bgra, w, h, b.x0, b.y0, bw, bh) || g_line.empty()) continue;
