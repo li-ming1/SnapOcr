@@ -21,8 +21,9 @@
 namespace {
 
 constexpr wchar_t kOrbCls[] = L"SnapOcr.Orb", kSelCls[] = L"SnapOcr.Select", kToastCls[] = L"SnapOcr.Toast";
-constexpr UINT kDone = WM_APP + 1, kTimer = 1;
+constexpr UINT kDone = WM_APP + 1, kTimer = 1, kIdleUnload = 2;
 constexpr unsigned kDim = 140;
+constexpr UINT kIdleUnloadMs = 8000; // free ORT after idle
 
 HINSTANCE g_inst{};
 HWND g_orb{}, g_sel{}, g_toast{};
@@ -277,8 +278,13 @@ LRESULT CALLBACK SelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 void StartSel() {
 	if (g_sel) return;
-	int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-	int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+	// Only the monitor under cursor — avoids dual-4K virtual-screen 2× bitmaps (~100MB+).
+	POINT cur{}; GetCursorPos(&cur);
+	HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+	MONITORINFO mi{ sizeof(mi) };
+	GetMonitorInfoW(mon, &mi);
+	const RECT& rc = mi.rcMonitor;
+	int vx = rc.left, vy = rc.top, vw = rc.right - rc.left, vh = rc.bottom - rc.top;
 	gS = {}; gS.ox = vx; gS.oy = vy;
 	HDC scr = GetDC(nullptr);
 	if (!scr) { ShowOrb(); return; }
@@ -290,6 +296,7 @@ void StartSel() {
 	ReleaseDC(nullptr, scr);
 	g_sel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kSelCls, L"", WS_POPUP,
 		vx, vy, vw, vh, nullptr, nullptr, g_inst, nullptr);
+	// Dim via GDI darken pass is heavy; still one-time full frame on single monitor.
 	Dim({ 0, 0, gS.back.w, gS.back.h });
 	ShowWindow(g_sel, SW_SHOW); UpdateWindow(g_sel);
 	SetForegroundWindow(g_sel); SetFocus(g_sel);
@@ -305,6 +312,8 @@ struct OcrJob {
 
 DWORD WINAPI OcrThread(void* p) {
 	auto* job = static_cast<OcrJob*>(p);
+	// Keep UI/system responsive — one ORT thread already; lower this worker too.
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 	auto* heap = new OcrResult(RecognizeBgra(job->w, job->h, job->px.data(), job->px.size()));
 	job->px.clear(); job->px.shrink_to_fit();
 	if (!PostMessageW(g_orb, kDone, (WPARAM)job->gen, (LPARAM)heap)) delete heap;
@@ -313,9 +322,16 @@ DWORD WINAPI OcrThread(void* p) {
 }
 
 void OcrAsync(std::vector<uint8_t> px, int w, int h) {
+	if (g_orb) KillTimer(g_orb, kIdleUnload);
 	auto* job = new OcrJob{ std::move(px), w, h, ++g_gen };
-	if (HANDLE th = CreateThread(nullptr, 0, OcrThread, job, 0, nullptr)) CloseHandle(th);
+	// Small stack — OCR uses heap for tensors.
+	if (HANDLE th = CreateThread(nullptr, 256 * 1024, OcrThread, job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr))
+		CloseHandle(th);
 	else delete job;
+}
+
+void ScheduleIdleUnload() {
+	if (g_orb) SetTimer(g_orb, kIdleUnload, kIdleUnloadMs, nullptr);
 }
 
 void Finish(const RECT& scr) {
@@ -462,9 +478,17 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 			}
 			delete r;
 		}
+		ScheduleIdleUnload();
 		return 0;
 	}
+	case WM_TIMER:
+		if (w == kIdleUnload) {
+			KillTimer(h, kIdleUnload);
+			OcrUnload(); // free models/dll while idle
+		}
+		return 0;
 	case WM_DESTROY:
+		KillTimer(h, kIdleUnload);
 		gO.dib.reset(); gO.ready = false; g_orb = nullptr; PostQuitMessage(0); return 0;
 	}
 	return DefWindowProcW(h, m, w, l);

@@ -11,4 +11,7 @@ struct OcrResult {
 
 // BGRA32 top-down. Lazy-loads ORT + models from exe dir.
 [[nodiscard]] OcrResult RecognizeBgra(int w, int h, const std::uint8_t* bgra, std::size_t bytes);
-void OcrShutdown();
+
+// Drop sessions/dll (keeps ability to reload). Call when idle to free RAM.
+void OcrUnload();
+void OcrShutdown(); // same as unload (compat)

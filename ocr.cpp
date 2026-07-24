@@ -1,4 +1,4 @@
-// PP-OCR tiny (ONNX Runtime) — size-oriented: no iostream/filesystem/std::thread
+// PP-OCR tiny — low peak CPU/RAM: 1-thread ORT, smaller det, free after use
 #include "ocr.h"
 #include <windows.h>
 #include "onnxruntime_c_api.h"
@@ -28,9 +28,10 @@ struct Guard {
 	Guard(const Guard&) = delete;
 };
 
-constexpr int kDetMax = 960, kStride = 32, kMinArea = 12, kPad = 5;
+// Quality-matched PP-OCR tiny defaults (do not lower for speed).
+constexpr int kDetMax = 960, kStride = 32, kMinArea = 12, kPad = 5, kDilate = 1;
 constexpr float kDetT = 0.3f, kBoxT = 0.4f, kPadY = 0.22f, kPadX = 0.06f;
-constexpr int kDilate = 1, kRecH = 48, kRecMaxW = 1280;
+constexpr int kRecH = 48, kRecMaxW = 1280;
 constexpr const char *kIn = "x", *kOut = "fetch_name_0";
 
 struct Api { HMODULE mod{}; const OrtApi* ort{}; };
@@ -62,31 +63,35 @@ std::vector<float> g_ten;
 std::vector<uint8_t> g_mask, g_tmp, g_vis;
 std::vector<int> g_q;
 std::string g_line, g_text, g_dictBlob;
-std::vector<uint32_t> g_dictOff; // start offsets into g_dictBlob; end = next or size
+std::vector<uint32_t> g_dictOff;
 
 struct Box { int x0, y0, x1, y1; };
-struct Bgr { float b, g, r; };
 struct Meta { int th, tw, rh, rw; float s; };
 
 void drop(OrtStatus* s) { if (s && g_api.ort) g_api.ort->ReleaseStatus(s); }
 
-void wipe() {
-	g_ten.clear(); g_mask.clear(); g_tmp.clear(); g_vis.clear();
-	g_q.clear(); g_line.clear(); g_text.clear();
+void freeScratch() {
+	g_ten.clear(); g_ten.shrink_to_fit();
+	g_mask.clear(); g_mask.shrink_to_fit();
+	g_tmp.clear(); g_tmp.shrink_to_fit();
+	g_vis.clear(); g_vis.shrink_to_fit();
+	g_q.clear(); g_q.shrink_to_fit();
+	g_line.clear(); g_line.shrink_to_fit();
+	g_text.clear(); g_text.shrink_to_fit();
 }
 
-void unload() {
+void unloadSessions() {
 	if (auto* o = g_api.ort) {
-		if (g_mem) o->ReleaseMemoryInfo(g_mem);
-		if (g_rec) o->ReleaseSession(g_rec);
-		if (g_det) o->ReleaseSession(g_det);
-		if (g_env) o->ReleaseEnv(g_env);
+		if (g_mem) { o->ReleaseMemoryInfo(g_mem); g_mem = nullptr; }
+		if (g_rec) { o->ReleaseSession(g_rec); g_rec = nullptr; }
+		if (g_det) { o->ReleaseSession(g_det); g_det = nullptr; }
+		if (g_env) { o->ReleaseEnv(g_env); g_env = nullptr; }
 	}
-	if (g_api.mod) FreeLibrary(g_api.mod);
-	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr;
-	g_ready = g_tried = false;
-	wipe();
-	g_dictBlob.clear(); g_dictOff.clear();
+	if (g_api.mod) { FreeLibrary(g_api.mod); g_api.mod = nullptr; }
+	g_api = {};
+	g_ready = false;
+	g_tried = false; // allow reload
+	freeScratch();
 }
 
 bool exeDir(wchar_t* out, size_t cap) {
@@ -128,44 +133,38 @@ bool loadDict(const wchar_t* path) {
 	if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 8 * 1024 * 1024) {
 		CloseHandle(h); return false;
 	}
-	g_dictBlob.assign((size_t)sz.QuadPart, '\0');
+	std::string raw((size_t)sz.QuadPart, '\0');
 	DWORD rd = 0;
-	BOOL ok = ReadFile(h, g_dictBlob.data(), (DWORD)g_dictBlob.size(), &rd, nullptr);
+	BOOL ok = ReadFile(h, raw.data(), (DWORD)raw.size(), &rd, nullptr);
 	CloseHandle(h);
-	if (!ok || !rd) { g_dictBlob.clear(); return false; }
-	g_dictBlob.resize(rd);
-	// Normalize lines into contiguous blob: entry\0entry\0...
-	std::string norm; norm.reserve(rd + 64);
+	if (!ok || !rd) return false;
+	raw.resize(rd);
+
+	g_dictBlob.clear();
+	g_dictBlob.reserve(rd + 64);
+	g_dictOff.clear();
 	g_dictOff.reserve(7000);
-	for (size_t i = 0; i < g_dictBlob.size();) {
+	for (size_t i = 0; i < raw.size();) {
 		size_t j = i;
-		while (j < g_dictBlob.size() && g_dictBlob[j] != '\n') ++j;
+		while (j < raw.size() && raw[j] != '\n') ++j;
 		size_t len = j - i;
-		if (len && g_dictBlob[i + len - 1] == '\r') --len;
-		g_dictOff.push_back((uint32_t)norm.size());
-		if (len == 0) norm.push_back(' ');
-		else norm.append(g_dictBlob.data() + i, len);
-		norm.push_back('\0');
-		i = j < g_dictBlob.size() ? j + 1 : j;
+		if (len && raw[i + len - 1] == '\r') --len;
+		g_dictOff.push_back((uint32_t)g_dictBlob.size());
+		if (len == 0) g_dictBlob.push_back(' ');
+		else g_dictBlob.append(raw.data() + i, len);
+		g_dictBlob.push_back('\0');
+		i = j < raw.size() ? j + 1 : j;
 	}
-	g_dictBlob.swap(norm);
 	return !g_dictOff.empty();
 }
 
 std::string_view dictAt(int idx) {
 	if (idx < 0 || idx >= (int)g_dictOff.size()) return {};
-	const char* p = g_dictBlob.data() + g_dictOff[(size_t)idx];
-	return p;
-}
-
-int cpuThreads() {
-	SYSTEM_INFO si{}; GetSystemInfo(&si);
-	unsigned n = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1;
-	return (int)std::clamp(n / 2u, 1u, 2u);
+	return g_dictBlob.data() + g_dictOff[(size_t)idx];
 }
 
 bool load() {
-	if (g_tried) return g_ready;
+	if (g_ready) return true;
 	g_tried = true;
 
 	wchar_t dir[MAX_PATH]{}, ortP[MAX_PATH]{}, detP[MAX_PATH]{}, recP[MAX_PATH]{}, keysP[MAX_PATH]{};
@@ -187,43 +186,47 @@ bool load() {
 	auto* ab = get ? get() : nullptr;
 	g_api.ort = ab && ab->GetApi ? ab->GetApi(ORT_API_VERSION) : nullptr;
 	if (!g_api.ort && ab) g_api.ort = ab->GetApi(1);
-	if (!g_api.ort) { unload(); return false; }
+	if (!g_api.ort) { unloadSessions(); return false; }
 
 	OrtStatus* st = g_api.ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "ocr", &g_env);
-	if (st || !g_env) { drop(st); unload(); return false; }
+	if (st || !g_env) { drop(st); unloadSessions(); return false; }
 
 	OrtSessionOptions* opts{};
 	st = g_api.ort->CreateSessionOptions(&opts);
-	if (st || !opts) { drop(st); unload(); return false; }
-	g_api.ort->SetIntraOpNumThreads(opts, cpuThreads());
+	if (st || !opts) { drop(st); unloadSessions(); return false; }
+
+	// 1 thread: lower peak CPU; sequential rec already single-threaded.
+	g_api.ort->SetIntraOpNumThreads(opts, 1);
 	g_api.ort->SetInterOpNumThreads(opts, 1);
 	g_api.ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC);
-	g_api.ort->EnableCpuMemArena(opts);
-	g_api.ort->EnableMemPattern(opts);
+	// No arena/pattern — less retained RAM after Run.
+	g_api.ort->DisableCpuMemArena(opts);
+	g_api.ort->DisableMemPattern(opts);
 
 	st = g_api.ort->CreateSession(g_env, detP, opts, &g_det);
-	if (st || !g_det) { drop(st); g_api.ort->ReleaseSessionOptions(opts); unload(); return false; }
+	if (st || !g_det) { drop(st); g_api.ort->ReleaseSessionOptions(opts); unloadSessions(); return false; }
 	st = g_api.ort->CreateSession(g_env, recP, opts, &g_rec);
 	g_api.ort->ReleaseSessionOptions(opts);
-	if (st || !g_rec) { drop(st); unload(); return false; }
+	if (st || !g_rec) { drop(st); unloadSessions(); return false; }
 
 	st = g_api.ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &g_mem);
-	if (st || !g_mem) { drop(st); unload(); return false; }
+	if (st || !g_mem) { drop(st); unloadSessions(); return false; }
 	return g_ready = true;
 }
 
-inline Bgr sample(const uint8_t* p, int w, int h, float fx, float fy) noexcept {
+// Bilinear BGR — required for det/rec quality (do not replace with nearest).
+inline void bilinBgr(const uint8_t* p, int w, int h, float fx, float fy, float& b, float& g, float& r) noexcept {
 	fx = std::clamp(fx, 0.f, (float)(w - 1));
 	fy = std::clamp(fy, 0.f, (float)(h - 1));
 	int x0 = (int)fx, y0 = (int)fy;
 	int x1 = (std::min)(x0 + 1, w - 1), y1 = (std::min)(y0 + 1, h - 1);
 	float dx = fx - x0, dy = fy - y0, ix = 1.f - dx, iy = 1.f - dy;
 	auto at = [&](int x, int y) { return p + ((size_t)y * w + x) * 4; };
-	auto *a = at(x0, y0), *b = at(x1, y0), *c = at(x0, y1), *d = at(x1, y1);
+	auto *a = at(x0, y0), *b0 = at(x1, y0), *c = at(x0, y1), *d = at(x1, y1);
 	float w00 = ix * iy, w10 = dx * iy, w01 = ix * dy, w11 = dx * dy;
-	return { a[0]*w00+b[0]*w10+c[0]*w01+d[0]*w11,
-	         a[1]*w00+b[1]*w10+c[1]*w01+d[1]*w11,
-	         a[2]*w00+b[2]*w10+c[2]*w01+d[2]*w11 };
+	b = a[0]*w00+b0[0]*w10+c[0]*w01+d[0]*w11;
+	g = a[1]*w00+b0[1]*w10+c[1]*w01+d[1]*w11;
+	r = a[2]*w00+b0[2]*w10+c[2]*w01+d[2]*w11;
 }
 
 bool ortRun(OrtSession* sess, std::array<int64_t, 4> shape, OrtVal& hold, float*& data, int64_t* dims, size_t& dn) {
@@ -264,9 +267,10 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 		float fy = y0 + (y + .5f) * sy - .5f;
 		size_t yo = (size_t)y * recW;
 		for (int x = 0; x < recW; ++x) {
-			auto c = sample(im, sw, sh, x0 + (x + .5f) * sx - .5f, fy);
+			float b, g, r;
+			bilinBgr(im, sw, sh, x0 + (x + .5f) * sx - .5f, fy, b, g, r);
 			size_t i = yo + x;
-			bp[i] = c.b * kS - 1.f; gp[i] = c.g * kS - 1.f; rp[i] = c.r * kS - 1.f;
+			bp[i] = b * kS - 1.f; gp[i] = g * kS - 1.f; rp[i] = r * kS - 1.f;
 		}
 	}
 	return recW;
@@ -331,9 +335,10 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 		float sy = (y + .5f) * inv - .5f;
 		size_t yo = (size_t)y * tw;
 		for (int x = 0; x < rw; ++x) {
-			auto c = sample(im, w, h, (x + .5f) * inv - .5f, sy);
+			float b, g, r;
+			bilinBgr(im, w, h, (x + .5f) * inv - .5f, sy, b, g, r);
 			size_t i = yo + x;
-			rP[i] = c.r * rM + rA; gP[i] = c.g * gM + gA; bP[i] = c.b * bM + bA;
+			rP[i] = r * rM + rA; gP[i] = g * gM + gA; bP[i] = b * bM + bA;
 		}
 	}
 	return m;
@@ -350,6 +355,7 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 		uint8_t* mr = g_mask.data() + (size_t)y * mw;
 		for (int x = 0; x < rw; ++x) mr[x] = pr[x] > kDetT;
 	}
+	// Morphological dilate reconnects broken strokes (quality).
 	if constexpr (kDilate > 0) {
 		g_tmp.assign(n, 0);
 		for (int y = 0; y < rh; ++y)
@@ -399,7 +405,7 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 			};
 			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) boxes.push_back(b);
 		}
-	// insertion sort — few boxes, avoids std::sort machinery weight
+	// reading order
 	for (size_t i = 1; i < boxes.size(); ++i) {
 		Box key = boxes[i];
 		int ky = (key.y0 + key.y1) / 2;
@@ -426,9 +432,21 @@ std::vector<Box> detect(const uint8_t* im, int w, int h) {
 	return fromProb(od, (int)dims[2], (int)dims[3], meta, w, h);
 }
 
+void trimWorkingSet() {
+	// Return unused pages to OS (Task Manager "memory" drops after OCR).
+	SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 } // namespace
 
-void OcrShutdown() { Guard lock{ g_mu }; unload(); }
+void OcrUnload() {
+	Guard lock{ g_mu };
+	unloadSessions();
+	// keep dict — small, avoids re-read
+	trimWorkingSet();
+}
+
+void OcrShutdown() { OcrUnload(); g_dictBlob.clear(); g_dictOff.clear(); }
 
 OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	OcrResult out;
@@ -437,8 +455,10 @@ OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	}
 	Guard lock{ g_mu };
 	if (!load()) { out.status = OcrStatus::Unavailable; return out; }
+
 	g_text.clear();
-	for (auto& b : detect(bgra, w, h)) {
+	auto boxes = detect(bgra, w, h);
+	for (auto& b : boxes) {
 		int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
 		if (bw < 2 || bh < 2 || !runRec(bgra, w, h, b.x0, b.y0, bw, bh) || g_line.empty()) continue;
 		if (!g_text.empty()) g_text.push_back('\n');
@@ -446,9 +466,14 @@ OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	}
 	if (g_text.empty() && runRec(bgra, w, h, 0, 0, w, h) && !g_line.empty())
 		g_text = g_line;
-	if (g_text.empty()) { wipe(); out.status = OcrStatus::Empty; return out; }
+
+	if (g_text.empty()) {
+		freeScratch();
+		out.status = OcrStatus::Empty;
+		return out;
+	}
 	out.status = OcrStatus::Ok;
 	out.text = toWide(g_text);
-	wipe();
+	freeScratch();
 	return out;
 }
