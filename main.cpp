@@ -21,10 +21,7 @@ namespace {
 constexpr wchar_t kOrbCls[] = L"SnapOcr.Orb", kSelCls[] = L"SnapOcr.Select", kToastCls[] = L"SnapOcr.Toast";
 constexpr UINT kDone = WM_APP + 1, kTimer = 1, kIdleUnload = 2, kIdleMs = 8000;
 constexpr unsigned kDim = 140;
-
-HINSTANCE g_inst{};
-HWND g_orb{}, g_sel{}, g_toast{};
-std::atomic<uint32_t> g_gen{ 0 };
+HINSTANCE g_inst{}; HWND g_orb{}, g_sel{}, g_toast{}; std::atomic<uint32_t> g_gen{ 0 };
 
 int Dpi(HWND h, int px) { return MulDiv(px, (int)GetDpiForWindow(h ? h : GetDesktopWindow()), 96); }
 void CenterNear(HWND h, int w, int ht) {
@@ -88,7 +85,6 @@ bool Capture(const RECT& rc, std::vector<uint8_t>& out, int& ow, int& oh) {
 	Opaque(out.data(), out.size()); ow = W; oh = H; return true;
 }
 
-// ---- toast ----
 void HideToast() { if (g_toast) { KillTimer(g_toast, kTimer); ShowWindow(g_toast, SW_HIDE); } }
 LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	if (m == WM_TIMER && w == kTimer) { HideToast(); return 0; }
@@ -121,7 +117,6 @@ void OcrToast(OcrStatus s) {
 		: s == OcrStatus::Unavailable ? L"OCR 不可用" : L"OCR 识别失败");
 }
 
-// ---- selection (current monitor only) ----
 struct Sel { bool drag{}, has{}; POINT a{}, b{}; RECT last{}; int ox{}, oy{}; Dib desk, back; } gS;
 void ShowOrb(); void HideOrb(); void Finish(const RECT&); void Cancel();
 
@@ -280,7 +275,6 @@ void Finish(const RECT& scr) {
 	if (!ok) Toast(L"OCR 识别失败"); else OcrAsync(std::move(px), w, h);
 }
 
-// ---- orb ----
 struct Orb { bool drag{}, moved{}; POINT d0{}, w0{}; int size{ 52 }; Dib dib; bool ready{}; } gO;
 
 void BlendText(uint8_t* px, const uint8_t* tp, int n) {

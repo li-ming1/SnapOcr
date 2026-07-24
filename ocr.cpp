@@ -24,7 +24,7 @@ struct Guard {
 	Guard(const Guard&) = delete;
 };
 
-// PP-OCR tiny quality defaults (do not lower)
+// quality defaults — do not lower
 constexpr int kDetMax = 960, kStride = 32, kMinArea = 12, kPad = 5, kDilate = 1;
 constexpr float kDetT = .3f, kBoxT = .4f, kPadY = .22f, kPadX = .06f;
 constexpr int kRecH = 48, kRecMaxW = 1280;
@@ -47,18 +47,9 @@ struct OrtVal {
 	explicit operator bool() const { return v != nullptr; }
 };
 
-Lock g_mu;
-Api g_api;
-OrtEnv* g_env{};
-OrtSession *g_det{}, *g_rec{};
-OrtMemoryInfo* g_mem{};
-bool g_ready{};
-std::vector<float> g_ten;
-std::vector<uint8_t> g_mask, g_tmp, g_vis;
-std::vector<int> g_q;
-std::string g_line, g_text, g_dictBlob;
-std::vector<uint32_t> g_dictOff;
-
+Lock g_mu; Api g_api; OrtEnv* g_env{}; OrtSession *g_det{}, *g_rec{}; OrtMemoryInfo* g_mem{}; bool g_ready{};
+std::vector<float> g_ten; std::vector<uint8_t> g_mask, g_tmp, g_vis; std::vector<int> g_q;
+std::string g_line, g_text, g_dictBlob; std::vector<uint32_t> g_dictOff;
 struct Box { int x0, y0, x1, y1; };
 struct Meta { int th, tw, rh, rw; float s; };
 
@@ -78,7 +69,6 @@ void unloadSessions() {
 	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr; g_ready = false;
 	freeScratch();
 }
-
 bool exeDir(wchar_t* o, size_t c) {
 	DWORD n = GetModuleFileNameW(nullptr, o, (DWORD)c);
 	if (!n || n >= c) return false;
@@ -102,7 +92,6 @@ std::wstring toWide(std::string_view u) {
 	MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), o.data(), n);
 	return o;
 }
-
 bool loadDict(const wchar_t* path) {
 	if (!g_dictOff.empty()) return true;
 	HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -127,7 +116,6 @@ bool loadDict(const wchar_t* path) {
 std::string_view dictAt(int i) {
 	return (i < 0 || i >= (int)g_dictOff.size()) ? std::string_view{} : g_dictBlob.data() + g_dictOff[(size_t)i];
 }
-
 bool load() {
 	if (g_ready) return true;
 	wchar_t dir[MAX_PATH]{}, ortP[MAX_PATH]{}, detP[MAX_PATH]{}, recP[MAX_PATH]{}, keysP[MAX_PATH]{};
@@ -137,7 +125,6 @@ bool load() {
 	joinPath(recP, MAX_PATH, dir, L"tiny_rec.onnx");
 	joinPath(keysP, MAX_PATH, dir, L"ppocr_keys.txt");
 	if (!fileOk(ortP) || !fileOk(detP) || !fileOk(recP) || !loadDict(keysP)) return false;
-
 	SetDllDirectoryW(dir); g_api.mod = LoadLibraryW(ortP); SetDllDirectoryW(nullptr);
 	if (!g_api.mod) return false;
 	using Fn = const OrtApiBase* (ORT_API_CALL*)();
@@ -146,7 +133,6 @@ bool load() {
 	g_api.ort = ab && ab->GetApi ? ab->GetApi(ORT_API_VERSION) : nullptr;
 	if (!g_api.ort && ab) g_api.ort = ab->GetApi(1);
 	if (!g_api.ort) { unloadSessions(); return false; }
-
 	OrtStatus* st = g_api.ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "ocr", &g_env);
 	if (st || !g_env) { drop(st); unloadSessions(); return false; }
 	OrtSessionOptions* opts{};
@@ -166,7 +152,6 @@ bool load() {
 	if (st || !g_mem) { drop(st); unloadSessions(); return false; }
 	return g_ready = true;
 }
-
 // single-pass bilinear BGR
 inline void bilin(const uint8_t* p, int w, int h, float fx, float fy, float& b, float& g, float& r) noexcept {
 	fx = std::clamp(fx, 0.f, (float)(w - 1)); fy = std::clamp(fy, 0.f, (float)(h - 1));
@@ -179,7 +164,6 @@ inline void bilin(const uint8_t* p, int w, int h, float fx, float fy, float& b, 
 	g = a[1]*w00+b0[1]*w10+c[1]*w01+d[1]*w11;
 	r = a[2]*w00+b0[2]*w10+c[2]*w01+d[2]*w11;
 }
-
 bool ortRun(OrtSession* sess, std::array<int64_t, 4> shape, OrtVal& hold, float*& data, int64_t* dims, size_t& dn) {
 	OrtVal in{ g_api.ort, nullptr };
 	OrtStatus* st = g_api.ort->CreateTensorWithDataAsOrtValue(
@@ -201,7 +185,6 @@ bool ortRun(OrtSession* sess, std::array<int64_t, 4> shape, OrtVal& hold, float*
 	g_api.ort->ReleaseTensorTypeAndShapeInfo(info);
 	return true;
 }
-
 int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	if (!im || bw <= 0 || bh <= 0) return 0;
 	x0 = std::clamp(x0, 0, sw); y0 = std::clamp(y0, 0, sh);
@@ -222,7 +205,6 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	}
 	return recW;
 }
-
 void ctc(const float* d, int T, int C) {
 	g_line.clear();
 	if (!d || T <= 0 || C <= 1 || g_dictOff.empty()) return;
@@ -236,7 +218,6 @@ void ctc(const float* d, int T, int C) {
 		last = mi;
 	}
 }
-
 bool runRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	int recW = fillRec(im, sw, sh, x0, y0, bw, bh);
 	if (recW <= 0) { g_line.clear(); return false; }
@@ -247,7 +228,6 @@ bool runRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	ctc(od, (int)dims[1], (int)dims[2]);
 	return !g_line.empty();
 }
-
 Meta fillDet(const uint8_t* im, int w, int h) {
 	Meta m{}; if (w <= 0 || h <= 0) return m;
 	int ms = (std::max)(w, h);
@@ -282,7 +262,6 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 	}
 	return m;
 }
-
 std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int oh) {
 	std::vector<Box> boxes;
 	int rh = (std::min)(meta.rh, mh), rw = (std::min)(meta.rw, mw);
@@ -339,7 +318,6 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 			};
 			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) boxes.push_back(b);
 		}
-	// reading-order insert sort (few boxes)
 	for (size_t i = 1; i < boxes.size(); ++i) {
 		Box key = boxes[i]; int ky = (key.y0 + key.y1) / 2; size_t j = i;
 		while (j > 0) {
@@ -351,7 +329,6 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 	}
 	return boxes;
 }
-
 std::vector<Box> detect(const uint8_t* im, int w, int h) {
 	if (!g_det || !g_api.ort) return {};
 	auto meta = fillDet(im, w, h);
