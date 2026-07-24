@@ -11,10 +11,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -299,14 +297,25 @@ void StartSel() {
 
 void Cancel() { Tear(); ShowOrb(); }
 
+struct OcrJob {
+	std::vector<uint8_t> px;
+	int w, h;
+	uint32_t gen;
+};
+
+DWORD WINAPI OcrThread(void* p) {
+	auto* job = static_cast<OcrJob*>(p);
+	auto* heap = new OcrResult(RecognizeBgra(job->w, job->h, job->px.data(), job->px.size()));
+	job->px.clear(); job->px.shrink_to_fit();
+	if (!PostMessageW(g_orb, kDone, (WPARAM)job->gen, (LPARAM)heap)) delete heap;
+	delete job;
+	return 0;
+}
+
 void OcrAsync(std::vector<uint8_t> px, int w, int h) {
-	uint32_t gen = ++g_gen;
-	std::thread([px = std::move(px), w, h, gen]() mutable {
-		auto r = RecognizeBgra(w, h, px.data(), px.size());
-		px = {};
-		auto heap = std::make_unique<OcrResult>(std::move(r));
-		if (PostMessageW(g_orb, kDone, (WPARAM)gen, (LPARAM)heap.get())) heap.release();
-	}).detach();
+	auto* job = new OcrJob{ std::move(px), w, h, ++g_gen };
+	if (HANDLE th = CreateThread(nullptr, 0, OcrThread, job, 0, nullptr)) CloseHandle(th);
+	else delete job;
 }
 
 void Finish(const RECT& scr) {
@@ -445,10 +454,13 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 		return dx * dx + dy * dy <= r * r ? HTCLIENT : HTTRANSPARENT;
 	}
 	case kDone: {
-		std::unique_ptr<OcrResult> r{ (OcrResult*)l };
-		if (r && (uint32_t)w == g_gen.load()) {
-			if (r->status == OcrStatus::Ok) ClipText(r->text);
-			OcrToast(r->status);
+		auto* r = (OcrResult*)l;
+		if (r) {
+			if ((uint32_t)w == g_gen.load()) {
+				if (r->status == OcrStatus::Ok) ClipText(r->text);
+				OcrToast(r->status);
+			}
+			delete r;
 		}
 		return 0;
 	}

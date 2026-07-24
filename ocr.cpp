@@ -1,4 +1,4 @@
-// PP-OCR tiny (ONNX Runtime)
+// PP-OCR tiny (ONNX Runtime) — size-oriented: no iostream/filesystem/std::thread
 #include "ocr.h"
 #include <windows.h>
 #include "onnxruntime_c_api.h"
@@ -7,16 +7,26 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
 namespace {
+
+struct Lock {
+	CRITICAL_SECTION cs{};
+	Lock() { InitializeCriticalSection(&cs); }
+	~Lock() { DeleteCriticalSection(&cs); }
+	void enter() { EnterCriticalSection(&cs); }
+	void leave() { LeaveCriticalSection(&cs); }
+};
+struct Guard {
+	Lock& L;
+	explicit Guard(Lock& l) : L(l) { L.enter(); }
+	~Guard() { L.leave(); }
+	Guard(const Guard&) = delete;
+};
 
 constexpr int kDetMax = 960, kStride = 32, kMinArea = 12, kPad = 5;
 constexpr float kDetT = 0.3f, kBoxT = 0.4f, kPadY = 0.22f, kPadX = 0.06f;
@@ -41,18 +51,18 @@ struct OrtVal {
 	explicit operator bool() const { return v != nullptr; }
 };
 
-std::mutex g_mu;
+Lock g_mu;
 Api g_api;
 OrtEnv* g_env{};
 OrtSession *g_det{}, *g_rec{};
 OrtMemoryInfo* g_mem{};
-std::vector<std::string> g_dict;
 bool g_tried{}, g_ready{};
 
 std::vector<float> g_ten;
 std::vector<uint8_t> g_mask, g_tmp, g_vis;
 std::vector<int> g_q;
-std::string g_line, g_text;
+std::string g_line, g_text, g_dictBlob;
+std::vector<uint32_t> g_dictOff; // start offsets into g_dictBlob; end = next or size
 
 struct Box { int x0, y0, x1, y1; };
 struct Bgr { float b, g, r; };
@@ -76,15 +86,29 @@ void unload() {
 	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr;
 	g_ready = g_tried = false;
 	wipe();
-	g_ten.shrink_to_fit(); g_mask.shrink_to_fit(); g_tmp.shrink_to_fit();
-	g_vis.shrink_to_fit(); g_q.shrink_to_fit(); g_line.shrink_to_fit(); g_text.shrink_to_fit();
-	g_dict.clear(); g_dict.shrink_to_fit();
+	g_dictBlob.clear(); g_dictOff.clear();
 }
 
-std::wstring exeDir() {
-	wchar_t p[MAX_PATH]{};
-	DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
-	return (!n || n >= MAX_PATH) ? L"" : std::filesystem::path{ p }.parent_path().wstring();
+bool exeDir(wchar_t* out, size_t cap) {
+	DWORD n = GetModuleFileNameW(nullptr, out, (DWORD)cap);
+	if (!n || n >= cap) return false;
+	wchar_t* slash = wcsrchr(out, L'\\');
+	if (!slash) slash = wcsrchr(out, L'/');
+	if (!slash) return false;
+	*slash = 0;
+	return true;
+}
+
+void joinPath(wchar_t* out, size_t cap, const wchar_t* dir, const wchar_t* name) {
+	lstrcpynW(out, dir, (int)cap);
+	size_t n = wcslen(out);
+	if (n + 1 < cap) { out[n++] = L'\\'; out[n] = 0; }
+	lstrcpynW(out + n, name, (int)(cap - n));
+}
+
+bool fileExists(const wchar_t* path) {
+	DWORD a = GetFileAttributesW(path);
+	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 std::wstring toWide(std::string_view u) {
@@ -96,31 +120,65 @@ std::wstring toWide(std::string_view u) {
 	return o;
 }
 
-bool loadDict(const std::filesystem::path& path) {
-	if (!g_dict.empty()) return true;
-	std::ifstream f(path, std::ios::binary);
-	if (!f) return false;
-	g_dict.reserve(7000);
-	for (std::string line; std::getline(f, line);) {
-		if (!line.empty() && line.back() == '\r') line.pop_back();
-		g_dict.push_back(line.empty() ? " " : std::move(line));
+bool loadDict(const wchar_t* path) {
+	if (!g_dictOff.empty()) return true;
+	HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (h == INVALID_HANDLE_VALUE) return false;
+	LARGE_INTEGER sz{};
+	if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 8 * 1024 * 1024) {
+		CloseHandle(h); return false;
 	}
-	return !g_dict.empty();
+	g_dictBlob.assign((size_t)sz.QuadPart, '\0');
+	DWORD rd = 0;
+	BOOL ok = ReadFile(h, g_dictBlob.data(), (DWORD)g_dictBlob.size(), &rd, nullptr);
+	CloseHandle(h);
+	if (!ok || !rd) { g_dictBlob.clear(); return false; }
+	g_dictBlob.resize(rd);
+	// Normalize lines into contiguous blob: entry\0entry\0...
+	std::string norm; norm.reserve(rd + 64);
+	g_dictOff.reserve(7000);
+	for (size_t i = 0; i < g_dictBlob.size();) {
+		size_t j = i;
+		while (j < g_dictBlob.size() && g_dictBlob[j] != '\n') ++j;
+		size_t len = j - i;
+		if (len && g_dictBlob[i + len - 1] == '\r') --len;
+		g_dictOff.push_back((uint32_t)norm.size());
+		if (len == 0) norm.push_back(' ');
+		else norm.append(g_dictBlob.data() + i, len);
+		norm.push_back('\0');
+		i = j < g_dictBlob.size() ? j + 1 : j;
+	}
+	g_dictBlob.swap(norm);
+	return !g_dictOff.empty();
+}
+
+std::string_view dictAt(int idx) {
+	if (idx < 0 || idx >= (int)g_dictOff.size()) return {};
+	const char* p = g_dictBlob.data() + g_dictOff[(size_t)idx];
+	return p;
+}
+
+int cpuThreads() {
+	SYSTEM_INFO si{}; GetSystemInfo(&si);
+	unsigned n = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1;
+	return (int)std::clamp(n / 2u, 1u, 2u);
 }
 
 bool load() {
 	if (g_tried) return g_ready;
 	g_tried = true;
-	auto dir = exeDir();
-	if (dir.empty()) return false;
-	std::filesystem::path base{ dir };
-	auto ortP = base / L"onnxruntime.dll", detP = base / L"tiny_det.onnx", recP = base / L"tiny_rec.onnx";
-	if (!std::filesystem::exists(ortP) || !std::filesystem::exists(detP)
-		|| !std::filesystem::exists(recP) || !loadDict(base / L"ppocr_keys.txt"))
+
+	wchar_t dir[MAX_PATH]{}, ortP[MAX_PATH]{}, detP[MAX_PATH]{}, recP[MAX_PATH]{}, keysP[MAX_PATH]{};
+	if (!exeDir(dir, MAX_PATH)) return false;
+	joinPath(ortP, MAX_PATH, dir, L"onnxruntime.dll");
+	joinPath(detP, MAX_PATH, dir, L"tiny_det.onnx");
+	joinPath(recP, MAX_PATH, dir, L"tiny_rec.onnx");
+	joinPath(keysP, MAX_PATH, dir, L"ppocr_keys.txt");
+	if (!fileExists(ortP) || !fileExists(detP) || !fileExists(recP) || !loadDict(keysP))
 		return false;
 
-	SetDllDirectoryW(dir.c_str());
-	g_api.mod = LoadLibraryW(ortP.c_str());
+	SetDllDirectoryW(dir);
+	g_api.mod = LoadLibraryW(ortP);
 	SetDllDirectoryW(nullptr);
 	if (!g_api.mod) return false;
 
@@ -137,16 +195,15 @@ bool load() {
 	OrtSessionOptions* opts{};
 	st = g_api.ort->CreateSessionOptions(&opts);
 	if (st || !opts) { drop(st); unload(); return false; }
-	unsigned hc = std::thread::hardware_concurrency();
-	g_api.ort->SetIntraOpNumThreads(opts, (int)std::clamp(hc ? hc / 2u : 1u, 1u, 2u));
+	g_api.ort->SetIntraOpNumThreads(opts, cpuThreads());
 	g_api.ort->SetInterOpNumThreads(opts, 1);
 	g_api.ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC);
 	g_api.ort->EnableCpuMemArena(opts);
 	g_api.ort->EnableMemPattern(opts);
 
-	st = g_api.ort->CreateSession(g_env, detP.c_str(), opts, &g_det);
+	st = g_api.ort->CreateSession(g_env, detP, opts, &g_det);
 	if (st || !g_det) { drop(st); g_api.ort->ReleaseSessionOptions(opts); unload(); return false; }
-	st = g_api.ort->CreateSession(g_env, recP.c_str(), opts, &g_rec);
+	st = g_api.ort->CreateSession(g_env, recP, opts, &g_rec);
 	g_api.ort->ReleaseSessionOptions(opts);
 	if (st || !g_rec) { drop(st); unload(); return false; }
 
@@ -155,7 +212,6 @@ bool load() {
 	return g_ready = true;
 }
 
-// Bilinear BGR sample
 inline Bgr sample(const uint8_t* p, int w, int h, float fx, float fy) noexcept {
 	fx = std::clamp(fx, 0.f, (float)(w - 1));
 	fy = std::clamp(fy, 0.f, (float)(h - 1));
@@ -170,7 +226,6 @@ inline Bgr sample(const uint8_t* p, int w, int h, float fx, float fy) noexcept {
 	         a[2]*w00+b[2]*w10+c[2]*w01+d[2]*w11 };
 }
 
-// Run session; out holds tensor for lifetime of `hold`.
 bool ortRun(OrtSession* sess, std::array<int64_t, 4> shape, OrtVal& hold, float*& data, int64_t* dims, size_t& dn) {
 	OrtVal in{ g_api.ort, nullptr };
 	OrtStatus* st = g_api.ort->CreateTensorWithDataAsOrtValue(
@@ -219,14 +274,14 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 
 void ctc(const float* d, int T, int C) {
 	g_line.clear();
-	if (!d || T <= 0 || C <= 1 || g_dict.empty()) return;
+	if (!d || T <= 0 || C <= 1 || g_dictOff.empty()) return;
 	g_line.reserve((size_t)T);
-	int n = (int)g_dict.size(), last = 0;
+	int n = (int)g_dictOff.size(), last = 0;
 	for (int t = 0; t < T; ++t) {
 		const float* row = d + (size_t)t * C;
 		int mi = 0; float mp = row[0];
 		for (int c = 1; c < C; ++c) if (row[c] > mp) { mp = row[c]; mi = c; }
-		if (mi && mi != last && mi <= n) g_line += g_dict[(size_t)mi - 1];
+		if (mi && mi != last && mi <= n) g_line += dictAt(mi - 1);
 		last = mi;
 	}
 }
@@ -259,7 +314,6 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 	constexpr float rA = -.485f/.229f, gA = -.456f/.224f, bA = -.406f/.225f;
 	float *rP = g_ten.data(), *gP = rP + plane, *bP = gP + plane;
 
-	// scale==1: direct path, no bilinear
 	if (s == 1.f && rw == w && rh == h) {
 		for (int y = 0; y < rh; ++y) {
 			const uint8_t* row = im + (size_t)y * w * 4;
@@ -345,10 +399,20 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 			};
 			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) boxes.push_back(b);
 		}
-	std::sort(boxes.begin(), boxes.end(), [](const Box& a, const Box& b) {
-		int ay = (a.y0 + a.y1) / 2, by = (b.y0 + b.y1) / 2;
-		return std::abs(ay - by) > 10 ? ay < by : a.x0 < b.x0;
-	});
+	// insertion sort — few boxes, avoids std::sort machinery weight
+	for (size_t i = 1; i < boxes.size(); ++i) {
+		Box key = boxes[i];
+		int ky = (key.y0 + key.y1) / 2;
+		size_t j = i;
+		while (j > 0) {
+			Box& p = boxes[j - 1];
+			int py = (p.y0 + p.y1) / 2;
+			bool before = std::abs(py - ky) > 10 ? ky < py : key.x0 < p.x0;
+			if (!before) break;
+			boxes[j] = p; --j;
+		}
+		boxes[j] = key;
+	}
 	return boxes;
 }
 
@@ -364,14 +428,14 @@ std::vector<Box> detect(const uint8_t* im, int w, int h) {
 
 } // namespace
 
-void OcrShutdown() { std::lock_guard lock{ g_mu }; unload(); }
+void OcrShutdown() { Guard lock{ g_mu }; unload(); }
 
 OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	OcrResult out;
 	if (w <= 0 || h <= 0 || !bgra || bytes < (size_t)w * h * 4) {
 		out.status = OcrStatus::Failed; return out;
 	}
-	std::lock_guard lock{ g_mu };
+	Guard lock{ g_mu };
 	if (!load()) { out.status = OcrStatus::Unavailable; return out; }
 	g_text.clear();
 	for (auto& b : detect(bgra, w, h)) {
