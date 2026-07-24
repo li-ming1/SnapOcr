@@ -24,7 +24,7 @@ struct Guard {
 	Guard(const Guard&) = delete;
 };
 
-// PP-OCR tiny quality defaults
+// PP-OCR tiny quality defaults (do not lower)
 constexpr int kDetMax = 960, kStride = 32, kMinArea = 12, kPad = 5, kDilate = 1;
 constexpr float kDetT = .3f, kBoxT = .4f, kPadY = .22f, kPadX = .06f;
 constexpr int kRecH = 48, kRecMaxW = 1280;
@@ -63,12 +63,10 @@ struct Box { int x0, y0, x1, y1; };
 struct Meta { int th, tw, rh, rw; float s; };
 
 void drop(OrtStatus* s) { if (s && g_api.ort) g_api.ort->ReleaseStatus(s); }
-
 void freeScratch() {
-	auto zap = [](auto& v) { v.clear(); v.shrink_to_fit(); };
-	zap(g_ten); zap(g_mask); zap(g_tmp); zap(g_vis); zap(g_q); zap(g_line); zap(g_text);
+	auto z = [](auto& v) { v.clear(); v.shrink_to_fit(); };
+	z(g_ten); z(g_mask); z(g_tmp); z(g_vis); z(g_q); z(g_line); z(g_text);
 }
-
 void unloadSessions() {
 	if (auto* o = g_api.ort) {
 		if (g_mem) o->ReleaseMemoryInfo(g_mem);
@@ -81,17 +79,16 @@ void unloadSessions() {
 	freeScratch();
 }
 
-bool exeDir(wchar_t* out, size_t cap) {
-	DWORD n = GetModuleFileNameW(nullptr, out, (DWORD)cap);
-	if (!n || n >= cap) return false;
-	wchar_t* s = wcsrchr(out, L'\\'); if (!s) s = wcsrchr(out, L'/');
+bool exeDir(wchar_t* o, size_t c) {
+	DWORD n = GetModuleFileNameW(nullptr, o, (DWORD)c);
+	if (!n || n >= c) return false;
+	wchar_t* s = wcsrchr(o, L'\\'); if (!s) s = wcsrchr(o, L'/');
 	if (!s) return false; *s = 0; return true;
 }
-void joinPath(wchar_t* out, size_t cap, const wchar_t* dir, const wchar_t* name) {
-	lstrcpynW(out, dir, (int)cap);
-	size_t n = wcslen(out);
-	if (n + 1 < cap) { out[n++] = L'\\'; out[n] = 0; }
-	lstrcpynW(out + n, name, (int)(cap - n));
+void joinPath(wchar_t* o, size_t c, const wchar_t* d, const wchar_t* n) {
+	lstrcpynW(o, d, (int)c); size_t k = wcslen(o);
+	if (k + 1 < c) { o[k++] = L'\\'; o[k] = 0; }
+	lstrcpynW(o + k, n, (int)(c - k));
 }
 bool fileOk(const wchar_t* p) {
 	DWORD a = GetFileAttributesW(p);
@@ -342,6 +339,7 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 			};
 			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) boxes.push_back(b);
 		}
+	// reading-order insert sort (few boxes)
 	for (size_t i = 1; i < boxes.size(); ++i) {
 		Box key = boxes[i]; int ky = (key.y0 + key.y1) / 2; size_t j = i;
 		while (j > 0) {
