@@ -1,4 +1,4 @@
-// SnapOcr — orb → select → OCR → clipboard
+// SnapOcr：悬浮球 → 框选 → OCR → 剪贴板
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,6 +21,10 @@ namespace {
 constexpr wchar_t kOrbCls[] = L"SnapOcr.Orb", kSelCls[] = L"SnapOcr.Select", kToastCls[] = L"SnapOcr.Toast";
 constexpr UINT kDone = WM_APP + 1, kTimer = 1, kIdleUnload = 2, kIdleMs = 8000;
 constexpr unsigned kDim = 140;
+// 压暗查表：拖动选区时免每像素乘除
+alignas(64) uint8_t g_dimLut[256];
+struct LutInit { LutInit() { for (int i = 0; i < 256; ++i) g_dimLut[i] = (uint8_t)((i * kDim) >> 8); } } g_lutInit;
+
 HINSTANCE g_inst{}; HWND g_orb{}, g_sel{}, g_toast{}; std::atomic<uint32_t> g_gen{ 0 };
 
 int Dpi(HWND h, int px) { return MulDiv(px, (int)GetDpiForWindow(h ? h : GetDesktopWindow()), 96); }
@@ -41,7 +45,9 @@ void ClipText(std::wstring_view t) {
 	CloseClipboard();
 }
 void Opaque(uint8_t* d, size_t n) noexcept {
-	for (auto *p = (uint32_t*)d, *e = p + n / 4; p != e; ++p) *p |= 0xFF000000u;
+	auto* p = (uint32_t*)d; size_t c = n / 4;
+	while (c >= 2) { *(uint64_t*)p |= 0xFF000000FF000000ull; p += 2; c -= 2; }
+	if (c) *p |= 0xFF000000u;
 }
 
 struct Dib {
@@ -117,6 +123,7 @@ void OcrToast(OcrStatus s) {
 		: s == OcrStatus::Unavailable ? L"OCR 不可用" : L"OCR 识别失败");
 }
 
+// 选区仅当前显示器
 struct Sel { bool drag{}, has{}; POINT a{}, b{}; RECT last{}; int ox{}, oy{}; Dib desk, back; } gS;
 void ShowOrb(); void HideOrb(); void Finish(const RECT&); void Cancel();
 
@@ -130,15 +137,15 @@ void Inflate(RECT& r, int pad, int mw, int mh) noexcept {
 void Dim(const RECT& a) {
 	auto* d = (uint32_t*)gS.back.bits; auto* s = (const uint32_t*)gS.desk.bits;
 	if (!d || !s) return;
-	int st = gS.back.w;
+	const uint8_t* lut = g_dimLut; int st = gS.back.w;
 	for (LONG y = a.top; y < a.bottom; ++y) {
 		size_t row = (size_t)y * st;
 		for (LONG x = a.left; x < a.right; ++x) {
 			uint32_t c = s[row + x];
 			d[row + x] = (c & 0xFF000000u)
-				| ((((c >> 16) & 0xFF) * kDim) >> 8 << 16)
-				| ((((c >> 8) & 0xFF) * kDim) >> 8 << 8)
-				| (((c & 0xFF) * kDim) >> 8);
+				| ((uint32_t)lut[(c >> 16) & 0xFF] << 16)
+				| ((uint32_t)lut[(c >> 8) & 0xFF] << 8)
+				| lut[c & 0xFF];
 		}
 	}
 }

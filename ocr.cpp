@@ -1,4 +1,4 @@
-// PP-OCR tiny — quality defaults; low idle RAM (unload / free scratch)
+// PP-OCR tiny：质量默认；空闲卸载降常驻
 #include "ocr.h"
 #include <windows.h>
 #include "onnxruntime_c_api.h"
@@ -24,7 +24,7 @@ struct Guard {
 	Guard(const Guard&) = delete;
 };
 
-// quality defaults — do not lower
+// 质量参数禁止下调
 constexpr int kDetMax = 960, kStride = 32, kMinArea = 12, kPad = 5, kDilate = 1;
 constexpr float kDetT = .3f, kBoxT = .4f, kPadY = .22f, kPadX = .06f;
 constexpr int kRecH = 48, kRecMaxW = 1280;
@@ -138,6 +138,7 @@ bool load() {
 	OrtSessionOptions* opts{};
 	st = g_api.ort->CreateSessionOptions(&opts);
 	if (st || !opts) { drop(st); unloadSessions(); return false; }
+	// 单线程降峰值 CPU；关 arena/pattern 降空闲
 	g_api.ort->SetIntraOpNumThreads(opts, 1);
 	g_api.ort->SetInterOpNumThreads(opts, 1);
 	g_api.ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC);
@@ -152,13 +153,17 @@ bool load() {
 	if (st || !g_mem) { drop(st); unloadSessions(); return false; }
 	return g_ready = true;
 }
-// single-pass bilinear BGR
-inline void bilin(const uint8_t* p, int w, int h, float fx, float fy, float& b, float& g, float& r) noexcept {
+
+// 双线性 BGR（det/rec 共用）
+__forceinline void bilin(const uint8_t* p, int w, int h, float fx, float fy, float& b, float& g, float& r) noexcept {
 	fx = std::clamp(fx, 0.f, (float)(w - 1)); fy = std::clamp(fy, 0.f, (float)(h - 1));
 	int x0 = (int)fx, y0 = (int)fy, x1 = (std::min)(x0 + 1, w - 1), y1 = (std::min)(y0 + 1, h - 1);
 	float dx = fx - x0, dy = fy - y0, ix = 1.f - dx, iy = 1.f - dy;
-	auto at = [&](int x, int y) { return p + ((size_t)y * w + x) * 4; };
-	auto *a = at(x0, y0), *b0 = at(x1, y0), *c = at(x0, y1), *d = at(x1, y1);
+	const size_t stride = (size_t)w * 4;
+	const uint8_t* a = p + (size_t)y0 * stride + (size_t)x0 * 4;
+	const uint8_t* b0 = p + (size_t)y0 * stride + (size_t)x1 * 4;
+	const uint8_t* c = p + (size_t)y1 * stride + (size_t)x0 * 4;
+	const uint8_t* d = p + (size_t)y1 * stride + (size_t)x1 * 4;
 	float w00 = ix * iy, w10 = dx * iy, w01 = ix * dy, w11 = dx * dy;
 	b = a[0]*w00+b0[0]*w10+c[0]*w01+d[0]*w11;
 	g = a[1]*w00+b0[1]*w10+c[1]*w01+d[1]*w11;
@@ -239,6 +244,7 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 	size_t plane = (size_t)th * tw;
 	g_ten.assign(plane * 3, 0.f);
 	m = { th, tw, rh, rw, s };
+	// ImageNet 归一化 CHW
 	constexpr float rM = 1.f/(255.f*.229f), gM = 1.f/(255.f*.224f), bM = 1.f/(255.f*.225f);
 	constexpr float rA = -.485f/.229f, gA = -.456f/.224f, bA = -.406f/.225f;
 	float *rP = g_ten.data(), *gP = rP + plane, *bP = gP + plane;
@@ -273,7 +279,19 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 		uint8_t* mr = g_mask.data() + (size_t)y * mw;
 		for (int x = 0; x < rw; ++x) mr[x] = pr[x] > kDetT;
 	}
-	if constexpr (kDilate > 0) {
+	// kDilate==1：3×3 方形膨胀
+	if constexpr (kDilate == 1) {
+		g_tmp.assign(n, 0);
+		for (int y = 0; y < rh; ++y)
+			for (int x = 0; x < rw; ++x) {
+				if (!g_mask[(size_t)y * mw + x]) continue;
+				int y0 = y ? y - 1 : 0, y1 = y + 1 < rh ? y + 1 : rh - 1;
+				int x0 = x ? x - 1 : 0, x1 = x + 1 < rw ? x + 1 : rw - 1;
+				for (int ny = y0; ny <= y1; ++ny)
+					for (int nx = x0; nx <= x1; ++nx) g_tmp[(size_t)ny * mw + nx] = 1;
+			}
+		g_mask.swap(g_tmp);
+	} else if constexpr (kDilate > 0) {
 		g_tmp.assign(n, 0);
 		for (int y = 0; y < rh; ++y)
 			for (int x = 0; x < rw; ++x) {
@@ -318,6 +336,7 @@ std::vector<Box> fromProb(const float* prob, int mh, int mw, const Meta& meta, i
 			};
 			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) boxes.push_back(b);
 		}
+	// 阅读序插入排序
 	for (size_t i = 1; i < boxes.size(); ++i) {
 		Box key = boxes[i]; int ky = (key.y0 + key.y1) / 2; size_t j = i;
 		while (j > 0) {
