@@ -13,13 +13,10 @@
 
 namespace {
 
-struct Lock {
-	CRITICAL_SECTION cs{};
-	Lock() { InitializeCriticalSection(&cs); } ~Lock() { DeleteCriticalSection(&cs); }
-};
+SRWLOCK g_mu{ SRWLOCK_INIT };
 struct Guard {
-	Lock& L; explicit Guard(Lock& l) : L(l) { EnterCriticalSection(&L.cs); }
-	~Guard() { LeaveCriticalSection(&L.cs); } Guard(const Guard&) = delete;
+	SRWLOCK& L; explicit Guard(SRWLOCK& l) : L(l) { AcquireSRWLockExclusive(&L); }
+	~Guard() { ReleaseSRWLockExclusive(&L); } Guard(const Guard&) = delete;
 };
 
 // 质量参数禁止下调
@@ -43,8 +40,8 @@ struct OrtVal {
 	OrtValue** put() { return &v; } explicit operator bool() const { return v != nullptr; }
 };
 
-Lock g_mu; Api g_api; OrtEnv* g_env{}; OrtSession *g_det{}, *g_rec{}; OrtMemoryInfo* g_mem{}; bool g_ready{};
-std::vector<float> g_ten; std::vector<uint8_t> g_mask, g_tmp, g_vis; std::vector<int> g_q;
+Api g_api; OrtEnv* g_env{}; OrtSession *g_det{}, *g_rec{}; OrtMemoryInfo* g_mem{}; bool g_ready{};
+std::vector<float> g_ten; std::vector<uint8_t> g_mask, g_tmp; std::vector<int> g_q;
 std::string g_line, g_text, g_dictBlob; std::vector<uint32_t> g_dictOff;
 struct Box { int x0, y0, x1, y1; };
 struct Meta { int th, tw, rh, rw; float s; };
@@ -57,10 +54,7 @@ void drop(OrtStatus* s) { if (s && g_api.ort) g_api.ort->ReleaseStatus(s); }
 // 识别后仅 clear 复用容量；卸模型时 shrink 降常驻
 void freeScratch(bool hard = false) {
 	auto z = [&](auto& v) { v.clear(); if (hard) v.shrink_to_fit(); };
-	z(g_ten); z(g_mask); z(g_tmp); z(g_vis); z(g_q); z(g_line); z(g_text); z(g_boxes); z(g_cols);
-}
-void zeroU8(std::vector<uint8_t>& v, size_t n) {
-	if (v.size() != n) v.assign(n, 0); else std::memset(v.data(), 0, n);
+	z(g_ten); z(g_mask); z(g_tmp); z(g_q); z(g_line); z(g_text); z(g_boxes); z(g_cols);
 }
 void unloadSessions() {
 	if (auto* o = g_api.ort) {
@@ -266,7 +260,7 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 	int rh = (std::min)(meta.rh, mh), rw = (std::min)(meta.rw, mw);
 	// 仅 rh×mw 会被访问（x 用 mw 跨度），不必按 mh 分配/清零
 	if (rh <= 0 || rw <= 0 || !prob) return; size_t n = (size_t)rh * mw;
-	if (g_mask.size() != n) g_mask.resize(n); if (g_tmp.size() != n) g_tmp.resize(n); zeroU8(g_vis, n);
+	if (g_mask.size() != n) g_mask.resize(n); if (g_tmp.size() != n) g_tmp.resize(n);
 	// 阈值 + 水平膨胀融合：滑动窗口，直接写 g_tmp，省去 g_mask 中间写入
 	for (int y = 0; y < rh; ++y) {
 		const float* pr = prob + (size_t)y * mw; auto* d = g_tmp.data() + (size_t)y * mw;
@@ -286,15 +280,15 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 
 	float inv = meta.s > 0.f ? 1.f / meta.s : 1.f;
 	g_q.clear(); g_q.reserve(1024); g_boxes.reserve(32);
-	auto* mask = g_mask.data(); auto* vis = g_vis.data();
+	auto* mask = g_mask.data();
 	static constexpr int dx[] = {-1,0,1,-1,1,-1,0,1}, dy[] = {-1,-1,-1,0,0,1,1,1};
-	// 队列 (y<<16)|x，免每步除法
+	// 队列 (y<<16)|x，免每步除法；mask 清零 = 已访问标记
 	for (int y = 0; y < rh; ++y)
 		for (int x = 0; x < rw; ++x) {
 			size_t st = (size_t)y * mw + x;
-			if (!mask[st] || vis[st]) continue;
+			if (!mask[st]) continue;
 			int minX = x, maxX = x, minY = y, maxY = y, area = 0; float sc = 0.f;
-			g_q.clear(); g_q.push_back((y << 16) | x); vis[st] = 1;
+			g_q.clear(); g_q.push_back((y << 16) | x); mask[st] = 0;
 			for (size_t qi = 0; qi < g_q.size(); ++qi) {
 				int pk = g_q[qi], cy = pk >> 16, cx = pk & 0xFFFF, idx = cy * mw + cx; ++area;
 				float p = prob[idx]; if (p > 0.f) sc += p;
@@ -304,7 +298,7 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 					int ny = cy + dy[k], nx = cx + dx[k];
 					if ((unsigned)ny >= (unsigned)rh || (unsigned)nx >= (unsigned)rw) continue;
 					int ni = ny * mw + nx;
-					if (mask[ni] && !vis[ni]) { vis[ni] = 1; g_q.push_back((ny << 16) | nx); }
+					if (mask[ni]) { mask[ni] = 0; g_q.push_back((ny << 16) | nx); }
 				}
 			}
 			if (area < kMinArea || sc / (std::max)(area, 1) < kBoxT) continue;

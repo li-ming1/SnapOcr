@@ -1,17 +1,17 @@
 // SnapOcr：悬浮球 → 框选 → OCR → 剪贴板
+#define GET_X_LP(lp) ((int)(short)LOWORD(lp))
+#define GET_Y_LP(lp) ((int)(short)HIWORD(lp))
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <windowsx.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <intrin.h>
-#include <string_view>
 #include <utility>
 #include <vector>
 #include "ocr.h"
@@ -55,11 +55,9 @@ struct Dib {
 	Dib(const Dib&) = delete; Dib& operator=(const Dib&) = delete;
 	Dib(Dib&& o) noexcept : bmp(o.bmp), bits(o.bits), w(o.w), h(o.h), dc(o.dc) { o.bmp = nullptr; o.dc = nullptr; }
 	Dib& operator=(Dib&& o) noexcept {
-		if (this != &o) {
-			reset();
-			bmp = std::exchange(o.bmp, nullptr); bits = std::exchange(o.bits, nullptr);
-			w = std::exchange(o.w, 0); h = std::exchange(o.h, 0); dc = std::exchange(o.dc, nullptr);
-		} return *this;
+		std::swap(bmp, o.bmp); std::swap(bits, o.bits);
+		std::swap(w, o.w); std::swap(h, o.h); std::swap(dc, o.dc);
+		return *this;
 	}
 	void reset() noexcept {
 		if (dc) DeleteDC(dc); if (bmp) DeleteObject(bmp);
@@ -86,9 +84,8 @@ bool Capture(const RECT& rc, std::vector<uint8_t>& out, int& ow, int& oh) {
 	Opaque(out.data(), out.size()); ow = W; oh = H; return true;
 }
 
-void HideToast() { if (g_toast) { KillTimer(g_toast, kTimer); ShowWindow(g_toast, SW_HIDE); } }
 	LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-		if (m == WM_TIMER && w == kTimer) { HideToast(); return 0; }
+		if (m == WM_TIMER && w == kTimer) { if (g_toast) { KillTimer(g_toast, kTimer); ShowWindow(g_toast, SW_HIDE); } return 0; }
 		if (m == WM_PAINT) {
 			PAINTSTRUCT ps; HDC hdc = BeginPaint(h, &ps); RECT rc; GetClientRect(h, &rc);
 			HBRUSH br = CreateSolidBrush(RGB(32, 32, 36)); FillRect(hdc, &rc, br); DeleteObject(br);
@@ -160,42 +157,39 @@ void Chrome(HDC hdc, const RECT& r, HWND h) {
 	SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(pen);
 }
 void Present(HWND h) {
-	if (!gS.desk || !gS.back) return;
-	RECT sel{}; bool has = false;
-	if (gS.drag || gS.has) { sel = Norm(gS.a, gS.b); has = sel.right > sel.left && sel.bottom > sel.top; }
-	int pad = Dpi(h, 6); RECT dirty{}; bool ok = false;
-	if (gS.has) { dirty = gS.last; Inflate(dirty, pad, gS.back.w, gS.back.h); ok = true; }
-	if (has) {
-		RECT n = sel; Inflate(n, pad, gS.back.w, gS.back.h);
-		if (ok) {
-			dirty.left = (std::min)(dirty.left, n.left); dirty.top = (std::min)(dirty.top, n.top);
-			dirty.right = (std::max)(dirty.right, n.right); dirty.bottom = (std::max)(dirty.bottom, n.bottom);
-		} else { dirty = n; ok = true; }
+		if (!gS.desk || !gS.back) return;
+		RECT sel{}; bool has = false;
+		if (gS.drag || gS.has) { sel = Norm(gS.a, gS.b); has = sel.right > sel.left && sel.bottom > sel.top; }
+		int pad = Dpi(h, 6);
+		RECT dirty{ INT_MAX, INT_MAX, INT_MIN, INT_MIN };
+		auto add = [&](RECT r) { Inflate(r, pad, gS.back.w, gS.back.h);
+			dirty.left = (std::min)(dirty.left, r.left); dirty.top = (std::min)(dirty.top, r.top);
+			dirty.right = (std::max)(dirty.right, r.right); dirty.bottom = (std::max)(dirty.bottom, r.bottom); };
+		if (gS.has) add(gS.last); if (has) add(sel);
+		HDC hdc = GetDC(h); if (!hdc) return;
+		if (dirty.right > dirty.left) {
+			Dim(dirty);
+			if (has) {
+				RECT c{ (std::max)(0L, sel.left), (std::max)(0L, sel.top),
+					(std::min)((LONG)gS.back.w, sel.right), (std::min)((LONG)gS.back.h, sel.bottom) };
+				if (c.right > c.left && c.bottom > c.top) { Clear(c); Chrome(gS.back.dc, sel, h); }
+			}
+			BitBlt(hdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+				gS.back.dc, dirty.left, dirty.top, SRCCOPY);
+		} else BitBlt(hdc, 0, 0, gS.back.w, gS.back.h, gS.back.dc, 0, 0, SRCCOPY);
+		ReleaseDC(h, hdc); gS.has = has; gS.last = has ? sel : RECT{};
 	}
-	HDC hdc = GetDC(h); if (!hdc) return;
-	if (ok && dirty.right > dirty.left) {
-		Dim(dirty);
-		if (has) {
-			RECT c{ (std::max)(0L, sel.left), (std::max)(0L, sel.top),
-				(std::min)((LONG)gS.back.w, sel.right), (std::min)((LONG)gS.back.h, sel.bottom) };
-			if (c.right > c.left && c.bottom > c.top) { Clear(c); Chrome(gS.back.dc, sel, h); }
-		}
-		BitBlt(hdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
-			gS.back.dc, dirty.left, dirty.top, SRCCOPY);
-	} else BitBlt(hdc, 0, 0, gS.back.w, gS.back.h, gS.back.dc, 0, 0, SRCCOPY);
-	ReleaseDC(h, hdc); gS.has = has; gS.last = has ? sel : RECT{};
-}
 void Tear() { if (g_sel) { DestroyWindow(g_sel); g_sel = nullptr; } gS.desk.reset(); gS.back.reset(); }
 LRESULT CALLBACK SelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	switch (m) {
 	case WM_LBUTTONDOWN:
-		gS.drag = true; gS.a = gS.b = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+		gS.drag = true; gS.a = gS.b = { GET_X_LP(l), GET_Y_LP(l) };
 		SetCapture(h); Present(h); return 0;
 	case WM_MOUSEMOVE:
-		if (gS.drag) { gS.b = { GET_X_LPARAM(l), GET_Y_LPARAM(l) }; Present(h); } return 0;
+		if (gS.drag) { gS.b = { GET_X_LP(l), GET_Y_LP(l) }; Present(h); } return 0;
 	case WM_LBUTTONUP:
 		if (gS.drag) {
-			gS.drag = false; ReleaseCapture(); gS.b = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+			gS.drag = false; ReleaseCapture(); gS.b = { GET_X_LP(l), GET_Y_LP(l) };
 			RECT r = Norm(gS.a, gS.b);
 			RECT scr{ r.left + gS.ox, r.top + gS.oy, r.right + gS.ox, r.bottom + gS.oy };
 			if (scr.right - scr.left >= 2 && scr.bottom - scr.top >= 2) Finish(scr); else Cancel();
@@ -258,30 +252,33 @@ void Finish(const RECT& scr) {
 	ShowOrb(); if (!ok) Toast(L"OCR 识别失败"); else OcrAsync(std::move(px), w, h);
 }
 
-struct Orb { bool drag{}, moved{}, pending{}; POINT d0{}, w0{}; int dstX{}, dstY{}; Dib dib; bool ready{}; uint32_t lastT{}; } gO;
+struct Orb { bool drag{}, moved{}, pending{}; POINT d0{}, w0{}; int dstX{}, dstY{}; Dib dib; uint32_t lastT{}; } gO;
 
 void RenderOrb(HWND h) {
 	int sz = Dpi(h, 36);
 	HDC scr = GetDC(nullptr);
-	if (!gO.dib.create(scr, sz, sz)) { ReleaseDC(nullptr, scr); gO.ready = false; return; }
+	if (!gO.dib.create(scr, sz, sz)) { ReleaseDC(nullptr, scr); return; }
 	ReleaseDC(nullptr, scr); std::memset(gO.dib.bits, 0, (size_t)sz * sz * 4);
 	int cx = sz / 2, r = sz / 2 - 1; float rf = (float)r;
+		float r2in = (rf - .5f) * (rf - .5f), r2out = (rf + .5f) * (rf + .5f);
 		auto* px = gO.dib.px();
 		for (int y = 0; y < sz; ++y) {
-			auto* row = px + (size_t)y * sz * 4;
+			auto* row = px + (size_t)y * sz * 4; float dy = y + .5f - cx, dy2 = dy * dy;
 			for (int x = 0; x < sz; ++x) {
-				float d2 = (x + .5f - cx) * (x + .5f - cx) + (y + .5f - cx) * (y + .5f - cx);
-				float a = std::clamp(rf + .5f - std::sqrt(d2), 0.f, 1.f);
-				if (a <= 0.f) continue;
-				unsigned ca = (unsigned)(a * 220.f);
+				float dx = x + .5f - cx, d2 = dx * dx + dy2;
+				if (d2 >= r2out) continue;
 				auto* p = row + x * 4;
-				p[0] = (uint8_t)(200 * ca / 255); p[1] = (uint8_t)(128 * ca / 255); p[2] = (uint8_t)(64 * ca / 255); p[3] = (uint8_t)ca;
+				if (d2 <= r2in) { p[0] = 172; p[1] = 110; p[2] = 55; p[3] = 220; }
+				else {
+					float a = rf + .5f - std::sqrt(d2);
+					unsigned ca = (unsigned)(a * 220.f);
+					p[0] = (uint8_t)(200 * ca / 255); p[1] = (uint8_t)(128 * ca / 255); p[2] = (uint8_t)(64 * ca / 255); p[3] = (uint8_t)ca;
+				}
 			}
 		}
-	gO.ready = (bool)gO.dib;
-}
-void PresentOrb(HWND h, int x, int y) {
-	if (!gO.ready) return;
+	}
+	void PresentOrb(HWND h, int x, int y) {
+		if (!gO.dib) return;
 	uint32_t now = GetTickCount(), dt = now - gO.lastT;
 	if (dt < 16) { gO.pending = true; return; }
 	gO.lastT = now; gO.pending = false;
@@ -327,7 +324,7 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 			if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
 			break;
 	case WM_NCHITTEST: {
-				POINT p{ GET_X_LPARAM(l), GET_Y_LPARAM(l) }; ScreenToClient(h, &p);
+				POINT p{ GET_X_LP(l), GET_Y_LP(l) }; ScreenToClient(h, &p);
 				int c = gO.dib.w / 2, r = c - 2, dx = p.x - c, dy = p.y - c;
 				return dx * dx + dy * dy <= r * r ? HTCLIENT : HTTRANSPARENT;
 		}
@@ -343,7 +340,7 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 			else if (w == 1 && gO.pending) { gO.pending = false; gO.lastT = 0; PresentOrb(h, gO.dstX, gO.dstY); KillTimer(h, 1); }
 			return 0;
 	case WM_DESTROY:
-			KillTimer(h, kIdleUnload); KillTimer(h, 1); gO.dib.reset(); gO.ready = false; g_orb = nullptr; PostQuitMessage(0); return 0;
+			KillTimer(h, kIdleUnload); KillTimer(h, 1); gO.dib.reset(); g_orb = nullptr; PostQuitMessage(0); return 0;
 	}
 	return DefWindowProcW(h, m, w, l);
 }
