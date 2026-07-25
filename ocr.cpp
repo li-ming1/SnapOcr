@@ -14,13 +14,13 @@
 namespace {
 
 SRWLOCK g_mu{ SRWLOCK_INIT };
-struct Guard {
-	SRWLOCK& L; explicit Guard(SRWLOCK& l) : L(l) { AcquireSRWLockExclusive(&L); }
-	~Guard() { ReleaseSRWLockExclusive(&L); } Guard(const Guard&) = delete;
+struct Lock {
+	Lock() { AcquireSRWLockExclusive(&g_mu); }
+	~Lock() { ReleaseSRWLockExclusive(&g_mu); } Lock(const Lock&) = delete;
 };
 
 // 质量参数禁止下调
-constexpr int kDetMax = 960, kStride = 32, kMinArea = 12, kPad = 5, kDilate = 1;
+constexpr int kDetMax = 960, kStride = 32, kMinArea = 12, kPad = 5;
 constexpr float kDetT = .3f, kBoxT = .4f, kPadY = .22f, kPadX = .06f;
 constexpr int kRecH = 48, kRecMaxW = 1280;
 constexpr const char *kIn = "x", *kOut = "fetch_name_0";
@@ -34,7 +34,7 @@ struct OrtVal {
 	OrtVal(const OrtVal&) = delete; OrtVal& operator=(const OrtVal&) = delete;
 	OrtVal(OrtVal&& o) noexcept : a(o.a), v(std::exchange(o.v, nullptr)) {}
 	OrtVal& operator=(OrtVal&& o) noexcept {
-		if (this != &o) { reset(); a = o.a; v = std::exchange(o.v, nullptr); } return *this;
+		std::swap(a, o.a); std::swap(v, o.v); return *this;
 	}
 	void reset() { if (v && a) a->ReleaseValue(v); v = nullptr; a = nullptr; }
 	OrtValue** put() { return &v; } explicit operator bool() const { return v != nullptr; }
@@ -331,7 +331,7 @@ bool detect(const uint8_t* im, int w, int h) {
 } // namespace
 
 void OcrUnload() {
-	Guard lock{ g_mu }; unloadSessions();
+	Lock lock; unloadSessions();
 	SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 void OcrShutdown() { OcrUnload(); g_dictBlob.clear(); g_dictOff.clear(); }
@@ -339,7 +339,7 @@ void OcrShutdown() { OcrUnload(); g_dictBlob.clear(); g_dictOff.clear(); }
 OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	OcrResult out;
 	if (w <= 0 || h <= 0 || !bgra || bytes < (size_t)w * h * 4) { out.status = OcrStatus::Failed; return out; }
-	Guard lock{ g_mu };
+	Lock lock;
 	if (!load()) { out.status = OcrStatus::Unavailable; return out; }
 	g_text.clear(); g_text.reserve(256); detect(bgra, w, h);
 	for (auto& b : g_boxes) {
@@ -348,8 +348,7 @@ OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 		if (!g_text.empty()) g_text.push_back('\n'); g_text += g_line;
 	}
 	if (g_text.empty() && runRec(bgra, w, h, 0, 0, w, h) && !g_line.empty()) g_text = g_line;
-	bool ok = !g_text.empty();
-	if (ok) { out.status = OcrStatus::Ok; out.text = toWide(g_text); }
+	if (!g_text.empty()) { out.status = OcrStatus::Ok; out.text = toWide(g_text); }
 	else out.status = OcrStatus::Empty;
 	freeScratch(); return out;
 }

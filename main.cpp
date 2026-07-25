@@ -25,10 +25,6 @@ constexpr unsigned kDim = 140;
 HINSTANCE g_inst{}; HWND g_orb{}, g_sel{}, g_toast{}; std::atomic<uint32_t> g_gen{ 0 };
 
 int Dpi(HWND h, int px) { return MulDiv(px, (int)GetDpiForWindow(h ? h : GetDesktopWindow()), 96); }
-void CenterNear(HWND h, int w, int ht) {
-	POINT p{}; GetCursorPos(&p);
-	SetWindowPos(h, HWND_TOPMOST, p.x - w / 2, p.y - ht - Dpi(h, 24), w, ht, SWP_SHOWWINDOW | SWP_NOACTIVATE);
-}
 void ClipText(std::wstring_view t) {
 	if (!OpenClipboard(nullptr)) return; EmptyClipboard();
 	HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
@@ -84,37 +80,34 @@ bool Capture(const RECT& rc, std::vector<uint8_t>& out, int& ow, int& oh) {
 	Opaque(out.data(), out.size()); ow = W; oh = H; return true;
 }
 
-	LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-		if (m == WM_TIMER && w == kTimer) { if (g_toast) { KillTimer(g_toast, kTimer); ShowWindow(g_toast, SW_HIDE); } return 0; }
-		if (m == WM_PAINT) {
-			PAINTSTRUCT ps; HDC hdc = BeginPaint(h, &ps); RECT rc; GetClientRect(h, &rc);
-			HBRUSH br = CreateSolidBrush(RGB(32, 32, 36)); FillRect(hdc, &rc, br); DeleteObject(br);
-			SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(240, 240, 240));
-			if (auto* t = (const wchar_t*)GetWindowLongPtrW(h, GWLP_USERDATA))
-				DrawTextW(hdc, t, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-			EndPaint(h, &ps); return 0;
-		}
-		return m == WM_NCHITTEST ? HTTRANSPARENT : DefWindowProcW(h, m, w, l);
+LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+	if (m == WM_TIMER && w == kTimer) { if (g_toast) { KillTimer(g_toast, kTimer); ShowWindow(g_toast, SW_HIDE); } return 0; }
+	if (m == WM_PAINT) {
+		PAINTSTRUCT ps; HDC hdc = BeginPaint(h, &ps); RECT rc; GetClientRect(h, &rc);
+		HBRUSH br = CreateSolidBrush(RGB(32, 32, 36)); FillRect(hdc, &rc, br); DeleteObject(br);
+		SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(240, 240, 240));
+		if (auto* t = (const wchar_t*)GetWindowLongPtrW(h, GWLP_USERDATA))
+			DrawTextW(hdc, t, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+		EndPaint(h, &ps); return 0;
 	}
-	void Toast(const wchar_t* t) {
-		if (!g_toast) {
-			g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
-				kToastCls, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, g_inst, nullptr);
-			SetLayeredWindowAttributes(g_toast, 0, 230, LWA_ALPHA);
-		}
-		SetWindowLongPtrW(g_toast, GWLP_USERDATA, (LONG_PTR)t);
-		HDC hdc = GetDC(g_toast); SIZE sz{}; GetTextExtentPoint32W(hdc, t, (int)wcslen(t), &sz); ReleaseDC(g_toast, hdc);
-		CenterNear(g_toast, sz.cx + Dpi(g_toast, 28), sz.cy + Dpi(g_toast, 16));
-		InvalidateRect(g_toast, nullptr, TRUE); SetTimer(g_toast, kTimer, 1200, nullptr);
+	return m == WM_NCHITTEST ? HTTRANSPARENT : DefWindowProcW(h, m, w, l);
+}
+void Toast(const wchar_t* t) {
+	if (!g_toast) {
+		g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+			kToastCls, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, g_inst, nullptr);
+		SetLayeredWindowAttributes(g_toast, 0, 230, LWA_ALPHA);
 	}
-	void OcrToast(OcrStatus s) {
-		if (s != OcrStatus::Ok) Toast(s == OcrStatus::Empty ? L"未识别到文字"
-			: s == OcrStatus::Unavailable ? L"OCR 不可用" : L"OCR 识别失败");
-	}
+	SetWindowLongPtrW(g_toast, GWLP_USERDATA, (LONG_PTR)t);
+	HDC hdc = GetDC(g_toast); SIZE sz{}; GetTextExtentPoint32W(hdc, t, (int)wcslen(t), &sz); ReleaseDC(g_toast, hdc);
+	POINT p{}; GetCursorPos(&p);
+	int tw = sz.cx + Dpi(g_toast, 28), th = sz.cy + Dpi(g_toast, 16);
+	SetWindowPos(g_toast, HWND_TOPMOST, p.x - tw / 2, p.y - th - Dpi(g_toast, 24), tw, th, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+	InvalidateRect(g_toast, nullptr, TRUE); SetTimer(g_toast, kTimer, 1200, nullptr);
+}
 
 // 选区仅当前显示器
 struct Sel { bool drag{}, has{}; POINT a{}, b{}; RECT last{}; int ox{}, oy{}; Dib desk, back; } gS;
-void ShowOrb(); void HideOrb(); void Finish(const RECT&); void Cancel();
 
 RECT Norm(POINT p, POINT q) noexcept {
 	return { (std::min)(p.x, q.x), (std::min)(p.y, q.y), (std::max)(p.x, q.x), (std::max)(p.y, q.y) };
@@ -157,79 +150,63 @@ void Chrome(HDC hdc, const RECT& r, HWND h) {
 	SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(pen);
 }
 void Present(HWND h) {
-		if (!gS.desk || !gS.back) return;
-		RECT sel{}; bool has = false;
-		if (gS.drag || gS.has) { sel = Norm(gS.a, gS.b); has = sel.right > sel.left && sel.bottom > sel.top; }
-		int pad = Dpi(h, 6);
-		RECT dirty{ INT_MAX, INT_MAX, INT_MIN, INT_MIN };
-		auto add = [&](RECT r) { Inflate(r, pad, gS.back.w, gS.back.h);
-			dirty.left = (std::min)(dirty.left, r.left); dirty.top = (std::min)(dirty.top, r.top);
-			dirty.right = (std::max)(dirty.right, r.right); dirty.bottom = (std::max)(dirty.bottom, r.bottom); };
-		if (gS.has) add(gS.last); if (has) add(sel);
-		HDC hdc = GetDC(h); if (!hdc) return;
-		if (dirty.right > dirty.left) {
-			Dim(dirty);
-			if (has) {
-				RECT c{ (std::max)(0L, sel.left), (std::max)(0L, sel.top),
-					(std::min)((LONG)gS.back.w, sel.right), (std::min)((LONG)gS.back.h, sel.bottom) };
-				if (c.right > c.left && c.bottom > c.top) { Clear(c); Chrome(gS.back.dc, sel, h); }
-			}
-			BitBlt(hdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
-				gS.back.dc, dirty.left, dirty.top, SRCCOPY);
-		} else BitBlt(hdc, 0, 0, gS.back.w, gS.back.h, gS.back.dc, 0, 0, SRCCOPY);
-		ReleaseDC(h, hdc); gS.has = has; gS.last = has ? sel : RECT{};
-	}
-void Tear() { if (g_sel) { DestroyWindow(g_sel); g_sel = nullptr; } gS.desk.reset(); gS.back.reset(); }
-LRESULT CALLBACK SelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-	switch (m) {
-	case WM_LBUTTONDOWN:
-		gS.drag = true; gS.a = gS.b = { GET_X_LP(l), GET_Y_LP(l) };
-		SetCapture(h); Present(h); return 0;
-	case WM_MOUSEMOVE:
-		if (gS.drag) { gS.b = { GET_X_LP(l), GET_Y_LP(l) }; Present(h); } return 0;
-	case WM_LBUTTONUP:
-		if (gS.drag) {
-			gS.drag = false; ReleaseCapture(); gS.b = { GET_X_LP(l), GET_Y_LP(l) };
-			RECT r = Norm(gS.a, gS.b);
-			RECT scr{ r.left + gS.ox, r.top + gS.oy, r.right + gS.ox, r.bottom + gS.oy };
-			if (scr.right - scr.left >= 2 && scr.bottom - scr.top >= 2) Finish(scr); else Cancel();
+	if (!gS.desk || !gS.back) return;
+	RECT sel{}; bool has = false;
+	if (gS.drag || gS.has) { sel = Norm(gS.a, gS.b); has = sel.right > sel.left && sel.bottom > sel.top; }
+	int pad = Dpi(h, 6);
+	RECT dirty{ INT_MAX, INT_MAX, INT_MIN, INT_MIN };
+	auto add = [&](RECT r) { Inflate(r, pad, gS.back.w, gS.back.h);
+		dirty.left = (std::min)(dirty.left, r.left); dirty.top = (std::min)(dirty.top, r.top);
+		dirty.right = (std::max)(dirty.right, r.right); dirty.bottom = (std::max)(dirty.bottom, r.bottom); };
+	if (gS.has) add(gS.last); if (has) add(sel);
+	HDC hdc = GetDC(h); if (!hdc) return;
+	if (dirty.right > dirty.left) {
+		Dim(dirty);
+		if (has) {
+			RECT c{ (std::max)(0L, sel.left), (std::max)(0L, sel.top),
+				(std::min)((LONG)gS.back.w, sel.right), (std::min)((LONG)gS.back.h, sel.bottom) };
+			if (c.right > c.left && c.bottom > c.top) { Clear(c); Chrome(gS.back.dc, sel, h); }
 		}
-		return 0;
-	case WM_RBUTTONUP: Cancel(); return 0;
-	case WM_KEYDOWN: if (w == VK_ESCAPE) { Cancel(); return 0; } break;
-	case WM_ERASEBKGND: return 1;
-	case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); Present(h); EndPaint(h, &ps); return 0; }
-	case WM_SETCURSOR: SetCursor(LoadCursorW(nullptr, IDC_CROSS)); return TRUE;
-	case WM_DESTROY: gS.desk.reset(); gS.back.reset(); g_sel = nullptr; return 0;
-	}
-	return DefWindowProcW(h, m, w, l);
+		BitBlt(hdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+			gS.back.dc, dirty.left, dirty.top, SRCCOPY);
+	} else BitBlt(hdc, 0, 0, gS.back.w, gS.back.h, gS.back.dc, 0, 0, SRCCOPY);
+	ReleaseDC(h, hdc); gS.has = has; gS.last = has ? sel : RECT{};
 }
-void StartSel() {
-	if (g_sel) return;
-	POINT cur{}; GetCursorPos(&cur); MONITORINFO mi{ sizeof(mi) };
-	GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi);
-	const RECT& rc = mi.rcMonitor;
-	int vx = rc.left, vy = rc.top, vw = rc.right - rc.left, vh = rc.bottom - rc.top;
-	gS = {}; gS.ox = vx; gS.oy = vy;
-	HDC scr = GetDC(nullptr); if (!scr) { ShowOrb(); return; }
-	if (!gS.desk.create(scr, vw, vh) || !gS.back.create(scr, vw, vh)) {
-		gS.desk.reset(); gS.back.reset(); ReleaseDC(nullptr, scr); ShowOrb(); Toast(L"OCR 识别失败"); return;
-	}
-	BitBlt(gS.desk.dc, 0, 0, vw, vh, scr, vx, vy, SRCCOPY | CAPTUREBLT); ReleaseDC(nullptr, scr);
-	g_sel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kSelCls, L"", WS_POPUP,
-		vx, vy, vw, vh, nullptr, nullptr, g_inst, nullptr);
-	Dim({ 0, 0, gS.back.w, gS.back.h });
-	ShowWindow(g_sel, SW_SHOW); UpdateWindow(g_sel); SetForegroundWindow(g_sel); SetFocus(g_sel);
+void Tear() { if (g_sel) { DestroyWindow(g_sel); g_sel = nullptr; } gS.desk.reset(); gS.back.reset(); }
+
+struct Orb { bool drag{}, moved{}, pending{}; POINT d0{}, w0{}; int dstX{}, dstY{}; Dib dib; uint32_t lastT{}; } gO;
+
+void PresentOrb(HWND h, int x, int y) {
+	if (!gO.dib) return;
+	uint32_t now = GetTickCount(), dt = now - gO.lastT;
+	if (dt < 16) { gO.pending = true; return; }
+	gO.lastT = now; gO.pending = false;
+	int sz = gO.dib.w; POINT dst{ x, y }, src{}; SIZE ssz{ sz, sz };
+	BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+	UpdateLayeredWindow(h, nullptr, &dst, &ssz, gO.dib.dc, &src, 0, &bf, ULW_ALPHA);
 }
-void Cancel() { Tear(); ShowOrb(); }
+void Snap(HWND h) {
+	RECT wr; GetWindowRect(h, &wr);
+	int w = wr.right - wr.left, ht = wr.bottom - wr.top, x = wr.left, y = wr.top, m = Dpi(h, 4), half = w / 2;
+	MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
+	const RECT& wa = mi.rcWork;
+	if (x + half < wa.left + half) x = wa.left - half + m;
+	else if (x + half > wa.right - half) x = wa.right - half - m;
+	if (y < wa.top + m) y = wa.top + m; else if (y + ht > wa.bottom - m) y = wa.bottom - ht - m;
+	PresentOrb(h, x, y);
+}
+void ShowOrb() {
+	if (!g_orb) return; RECT wr; GetWindowRect(g_orb, &wr);
+	PresentOrb(g_orb, wr.left, wr.top); ShowWindow(g_orb, SW_SHOWNOACTIVATE);
+}
 
 struct OcrJob { std::vector<uint8_t> px; int w, h; uint32_t gen; };
 DWORD WINAPI OcrThread(void* p) {
 	auto* job = static_cast<OcrJob*>(p);
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 	auto* heap = new OcrResult(RecognizeBgra(job->w, job->h, job->px.data(), job->px.size()));
-		if (!PostMessageW(g_orb, kDone, (WPARAM)job->gen, (LPARAM)heap)) delete heap;
-		delete job; return 0;
+	if (!PostMessageW(g_orb, kDone, (WPARAM)job->gen, (LPARAM)heap)) delete heap;
+	delete job; return 0;
 }
 void OcrAsync(std::vector<uint8_t> px, int w, int h) {
 	if (g_orb) KillTimer(g_orb, kIdleUnload);
@@ -252,14 +229,104 @@ void Finish(const RECT& scr) {
 	ShowOrb(); if (!ok) Toast(L"OCR 识别失败"); else OcrAsync(std::move(px), w, h);
 }
 
-struct Orb { bool drag{}, moved{}, pending{}; POINT d0{}, w0{}; int dstX{}, dstY{}; Dib dib; uint32_t lastT{}; } gO;
+void StartSel() {
+	if (g_sel) return;
+	POINT cur{}; GetCursorPos(&cur); MONITORINFO mi{ sizeof(mi) };
+	GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi);
+	const RECT& rc = mi.rcMonitor;
+	int vx = rc.left, vy = rc.top, vw = rc.right - rc.left, vh = rc.bottom - rc.top;
+	gS = {}; gS.ox = vx; gS.oy = vy;
+	HDC scr = GetDC(nullptr); if (!scr) { ShowOrb(); return; }
+	if (!gS.desk.create(scr, vw, vh) || !gS.back.create(scr, vw, vh)) {
+		gS.desk.reset(); gS.back.reset(); ReleaseDC(nullptr, scr); ShowOrb(); Toast(L"OCR 识别失败"); return;
+	}
+	BitBlt(gS.desk.dc, 0, 0, vw, vh, scr, vx, vy, SRCCOPY | CAPTUREBLT); ReleaseDC(nullptr, scr);
+	g_sel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kSelCls, L"", WS_POPUP,
+		vx, vy, vw, vh, nullptr, nullptr, g_inst, nullptr);
+	Dim({ 0, 0, gS.back.w, gS.back.h });
+	ShowWindow(g_sel, SW_SHOW); UpdateWindow(g_sel); SetForegroundWindow(g_sel); SetFocus(g_sel);
+}
 
-void RenderOrb(HWND h) {
-	int sz = Dpi(h, 36);
+LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+	switch (m) {
+	case WM_LBUTTONDOWN: {
+		gO.drag = true; gO.moved = false; gO.pending = false; GetCursorPos(&gO.d0);
+		RECT wr; GetWindowRect(h, &wr); gO.w0 = { wr.left, wr.top }; SetCapture(h); return 0;
+	}
+	case WM_MOUSEMOVE:
+		if (gO.drag) {
+			POINT p; GetCursorPos(&p);
+			int dx = p.x - gO.d0.x, dy = p.y - gO.d0.y;
+			if (std::abs(dx) + std::abs(dy) > Dpi(h, 3)) gO.moved = true;
+			gO.dstX = gO.w0.x + dx; gO.dstY = gO.w0.y + dy;
+			PresentOrb(h, gO.dstX, gO.dstY);
+			if (gO.pending) SetTimer(h, 1, 1, nullptr);
+		}
+		return 0;
+	case WM_LBUTTONUP:
+		if (gO.drag) {
+			gO.drag = false; ReleaseCapture(); KillTimer(h, 1);
+			if (gO.pending) { gO.pending = false; gO.lastT = 0; PresentOrb(h, gO.dstX, gO.dstY); }
+			if (gO.moved) Snap(h); else { if (g_orb) ShowWindow(g_orb, SW_HIDE); StartSel(); }
+		}
+		return 0;
+	case WM_RBUTTONUP: PostQuitMessage(0); return 0;
+	case WM_NCHITTEST: {
+		POINT p{ GET_X_LP(l), GET_Y_LP(l) }; ScreenToClient(h, &p);
+		int c = gO.dib.w / 2, r = c - 2, dx = p.x - c, dy = p.y - c;
+		return dx * dx + dy * dy <= r * r ? HTCLIENT : HTTRANSPARENT;
+	}
+	case kDone: {
+		if (auto* r = (OcrResult*)l) {
+			if ((uint32_t)w == g_gen.load()) {
+				if (r->status == OcrStatus::Ok) ClipText(r->text);
+				else Toast(r->status == OcrStatus::Empty ? L"未识别到文字"
+					: r->status == OcrStatus::Unavailable ? L"OCR 不可用" : L"OCR 识别失败");
+			}
+			delete r;
+		}
+		if (g_orb) SetTimer(g_orb, kIdleUnload, kIdleMs, nullptr); return 0;
+	}
+	case WM_TIMER:
+		if (w == kIdleUnload) { KillTimer(h, kIdleUnload); OcrUnload(); }
+		else if (w == 1 && gO.pending) { gO.pending = false; gO.lastT = 0; PresentOrb(h, gO.dstX, gO.dstY); KillTimer(h, 1); }
+		return 0;
+	case WM_DESTROY:
+		KillTimer(h, kIdleUnload); KillTimer(h, 1); gO.dib.reset(); g_orb = nullptr; PostQuitMessage(0); return 0;
+	}
+	return DefWindowProcW(h, m, w, l);
+}
+
+LRESULT CALLBACK SelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+	switch (m) {
+	case WM_LBUTTONDOWN:
+		gS.drag = true; gS.a = gS.b = { GET_X_LP(l), GET_Y_LP(l) };
+		SetCapture(h); Present(h); return 0;
+	case WM_MOUSEMOVE:
+		if (gS.drag) { gS.b = { GET_X_LP(l), GET_Y_LP(l) }; Present(h); } return 0;
+	case WM_LBUTTONUP:
+		if (gS.drag) {
+			gS.drag = false; ReleaseCapture(); gS.b = { GET_X_LP(l), GET_Y_LP(l) };
+			RECT r = Norm(gS.a, gS.b);
+			RECT scr{ r.left + gS.ox, r.top + gS.oy, r.right + gS.ox, r.bottom + gS.oy };
+			if (scr.right - scr.left >= 2 && scr.bottom - scr.top >= 2) Finish(scr); else { Tear(); ShowOrb(); }
+		}
+		return 0;
+	case WM_RBUTTONUP: Tear(); ShowOrb(); return 0;
+	case WM_KEYDOWN: if (w == VK_ESCAPE) { Tear(); ShowOrb(); return 0; } break;
+	case WM_ERASEBKGND: return 1;
+	case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); Present(h); EndPaint(h, &ps); return 0; }
+	case WM_DESTROY: gS.desk.reset(); gS.back.reset(); g_sel = nullptr; return 0;
+	}
+	return DefWindowProcW(h, m, w, l);
+}
+
+void CreateOrb() {
+	int sz = Dpi(nullptr, 36);
 	HDC scr = GetDC(nullptr);
-	if (!gO.dib.create(scr, sz, sz)) { ReleaseDC(nullptr, scr); return; }
-	ReleaseDC(nullptr, scr); std::memset(gO.dib.bits, 0, (size_t)sz * sz * 4);
-	int cx = sz / 2, r = sz / 2 - 1; float rf = (float)r;
+	if (gO.dib.create(scr, sz, sz)) {
+		ReleaseDC(nullptr, scr); std::memset(gO.dib.bits, 0, (size_t)sz * sz * 4);
+		int cx = sz / 2, r = sz / 2 - 1; float rf = (float)r;
 		float r2in = (rf - .5f) * (rf - .5f), r2out = (rf + .5f) * (rf + .5f);
 		auto* px = gO.dib.px();
 		for (int y = 0; y < sz; ++y) {
@@ -276,96 +343,23 @@ void RenderOrb(HWND h) {
 				}
 			}
 		}
-	}
-	void PresentOrb(HWND h, int x, int y) {
-		if (!gO.dib) return;
-	uint32_t now = GetTickCount(), dt = now - gO.lastT;
-	if (dt < 16) { gO.pending = true; return; }
-	gO.lastT = now; gO.pending = false;
-	int sz = gO.dib.w; POINT dst{ x, y }, src{}; SIZE ssz{ sz, sz };
-	BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-	UpdateLayeredWindow(h, nullptr, &dst, &ssz, gO.dib.dc, &src, 0, &bf, ULW_ALPHA);
-	}
-void Snap(HWND h) {
-	RECT wr; GetWindowRect(h, &wr);
-	int w = wr.right - wr.left, ht = wr.bottom - wr.top, x = wr.left, y = wr.top, m = Dpi(h, 4), half = w / 2;
-	MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
-	const RECT& wa = mi.rcWork;
-	if (x + half < wa.left + half) x = wa.left - half + m;
-	else if (x + half > wa.right - half) x = wa.right - half - m;
-	if (y < wa.top + m) y = wa.top + m; else if (y + ht > wa.bottom - m) y = wa.bottom - ht - m;
-	PresentOrb(h, x, y);
+	} else ReleaseDC(nullptr, scr);
+	RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+	int x = work.right - sz - Dpi(nullptr, 16), y = work.bottom - sz - Dpi(nullptr, 96);
+	g_orb = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+		kOrbCls, L"SnapOcr", WS_POPUP, x, y, sz, sz, nullptr, nullptr, g_inst, nullptr);
+	PresentOrb(g_orb, x, y); ShowWindow(g_orb, SW_SHOWNOACTIVATE);
 }
-LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-	switch (m) {
-	case WM_LBUTTONDOWN: {
-			gO.drag = true; gO.moved = false; gO.pending = false; GetCursorPos(&gO.d0);
-			RECT wr; GetWindowRect(h, &wr); gO.w0 = { wr.left, wr.top }; SetCapture(h); return 0;
-	}
-	case WM_MOUSEMOVE:
-			if (gO.drag) {
-				POINT p; GetCursorPos(&p);
-				int dx = p.x - gO.d0.x, dy = p.y - gO.d0.y;
-				if (std::abs(dx) + std::abs(dy) > Dpi(h, 3)) gO.moved = true;
-				gO.dstX = gO.w0.x + dx; gO.dstY = gO.w0.y + dy;
-				PresentOrb(h, gO.dstX, gO.dstY);
-				if (gO.pending) SetTimer(h, 1, 1, nullptr);
-			}
-			return 0;
-	case WM_LBUTTONUP:
-			if (gO.drag) {
-				gO.drag = false; ReleaseCapture(); KillTimer(h, 1);
-				if (gO.pending) { gO.pending = false; gO.lastT = 0; PresentOrb(h, gO.dstX, gO.dstY); }
-				if (gO.moved) Snap(h); else { HideOrb(); StartSel(); }
-			}
-			return 0;
-	case WM_RBUTTONUP: PostQuitMessage(0); return 0;
-	case WM_SETCURSOR:
-			if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
-			break;
-	case WM_NCHITTEST: {
-				POINT p{ GET_X_LP(l), GET_Y_LP(l) }; ScreenToClient(h, &p);
-				int c = gO.dib.w / 2, r = c - 2, dx = p.x - c, dy = p.y - c;
-				return dx * dx + dy * dy <= r * r ? HTCLIENT : HTTRANSPARENT;
-		}
-	case kDone: {
-			if (auto* r = (OcrResult*)l) {
-				if ((uint32_t)w == g_gen.load()) { if (r->status == OcrStatus::Ok) ClipText(r->text); OcrToast(r->status); }
-				delete r;
-			}
-			if (g_orb) SetTimer(g_orb, kIdleUnload, kIdleMs, nullptr); return 0;
-	}
-	case WM_TIMER:
-			if (w == kIdleUnload) { KillTimer(h, kIdleUnload); OcrUnload(); }
-			else if (w == 1 && gO.pending) { gO.pending = false; gO.lastT = 0; PresentOrb(h, gO.dstX, gO.dstY); KillTimer(h, 1); }
-			return 0;
-	case WM_DESTROY:
-			KillTimer(h, kIdleUnload); KillTimer(h, 1); gO.dib.reset(); g_orb = nullptr; PostQuitMessage(0); return 0;
-	}
-	return DefWindowProcW(h, m, w, l);
-}
-void ShowOrb() {
-	if (!g_orb) return; RECT wr; GetWindowRect(g_orb, &wr);
-	PresentOrb(g_orb, wr.left, wr.top); ShowWindow(g_orb, SW_SHOWNOACTIVATE);
-}
-void HideOrb() { if (g_orb) ShowWindow(g_orb, SW_HIDE); }
-void CreateOrb() {
-		RenderOrb(nullptr); int sz = gO.dib.w;
-		RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-		int x = work.right - sz - Dpi(nullptr, 16), y = work.bottom - sz - Dpi(nullptr, 96);
-		g_orb = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
-			kOrbCls, L"SnapOcr", WS_POPUP, x, y, sz, sz, nullptr, nullptr, g_inst, nullptr);
-		PresentOrb(g_orb, x, y); ShowWindow(g_orb, SW_SHOWNOACTIVATE);
-	}
+
 bool Reg(HINSTANCE inst) {
-	WNDCLASSEXW wc{ sizeof(wc) }; wc.hInstance = inst; wc.hbrBackground = nullptr;
-	auto reg = [&](WNDPROC p, const wchar_t* n, HCURSOR c, UINT st) {
-		wc.lpfnWndProc = p; wc.lpszClassName = n; wc.hCursor = c; wc.style = st;
-		return RegisterClassExW(&wc) != 0;
+	WNDCLASSW wc{}; wc.hInstance = inst; wc.hbrBackground = nullptr;
+	auto reg = [&](WNDPROC p, const wchar_t* n, HCURSOR c) {
+		wc.lpfnWndProc = p; wc.lpszClassName = n; wc.hCursor = c;
+		return RegisterClassW(&wc) != 0;
 	};
-	return reg(OrbProc, kOrbCls, LoadCursorW(nullptr, IDC_ARROW), 0)
-		&& reg(SelProc, kSelCls, LoadCursorW(nullptr, IDC_CROSS), 0)
-		&& reg(ToastProc, kToastCls, LoadCursorW(nullptr, IDC_ARROW), 0);
+	return reg(OrbProc, kOrbCls, LoadCursorW(nullptr, IDC_HAND))
+		&& reg(SelProc, kSelCls, LoadCursorW(nullptr, IDC_CROSS))
+		&& reg(ToastProc, kToastCls, LoadCursorW(nullptr, IDC_ARROW));
 }
 
 } // namespace
