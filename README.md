@@ -17,7 +17,7 @@
 build.bat
 ```
 
-产物：`x64\Release\SnapOcr.exe`
+产物：`x64\Release\SnapOcr.exe`44kb
 
 ## 运行时文件
 
@@ -35,11 +35,20 @@ build.bat
 | 文件 | 作用 |
 |------|------|
 | `main.cpp` | 悬浮球、框选、抓屏、剪贴板、Toast |
-| `ocr.cpp` / `ocr.h` | PP-OCR tiny（移植自 SnapForge） |
+| `ocr.cpp` / `ocr.h` | PP-OCR tiny |
 | `include/onnxruntime_c_api.h` | ORT C API |
 
 ## 要求
 
 - Windows 10+
-- Visual Studio 2026+（工具集 v145 / 兼容 MSVC）
+- Visual Studio 2026+（工具集 v145 / MSVC）
 - x64
+
+## 致谢
+
+- [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) — 百度飞桨 OCR 模型
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime) — 微软高性能推理引擎
+
+## 许可
+
+[Apache License 2.0](LICENSE)

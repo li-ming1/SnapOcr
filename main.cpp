@@ -309,7 +309,8 @@ LRESULT CALLBACK SelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	case WM_KEYDOWN: if (w == VK_ESCAPE) { Tear(); ShowOrb(); return 0; } break;
 	case WM_ERASEBKGND: return 1;
 	case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); Present(h); EndPaint(h, &ps); return 0; }
-	case WM_DESTROY: gS.desk.reset(); gS.back.reset(); g_sel = nullptr; return 0;
+	case WM_DESTROY: gS.desk.reset(); gS.back.reset(); g_sel = nullptr;
+			SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); return 0;
 	}
 	return DefWindowProcW(h, m, w, l);
 }
