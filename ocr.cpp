@@ -15,13 +15,11 @@ namespace {
 
 struct Lock {
 	CRITICAL_SECTION cs{};
-	Lock() { InitializeCriticalSection(&cs); }
-	~Lock() { DeleteCriticalSection(&cs); }
+	Lock() { InitializeCriticalSection(&cs); } ~Lock() { DeleteCriticalSection(&cs); }
 };
 struct Guard {
 	Lock& L; explicit Guard(Lock& l) : L(l) { EnterCriticalSection(&L.cs); }
-	~Guard() { LeaveCriticalSection(&L.cs); }
-	Guard(const Guard&) = delete;
+	~Guard() { LeaveCriticalSection(&L.cs); } Guard(const Guard&) = delete;
 };
 
 // 质量参数禁止下调
@@ -43,8 +41,7 @@ struct OrtVal {
 		return *this;
 	}
 	void reset() { if (v && a) a->ReleaseValue(v); v = nullptr; a = nullptr; }
-	OrtValue** put() { return &v; }
-	explicit operator bool() const { return v != nullptr; }
+	OrtValue** put() { return &v; } explicit operator bool() const { return v != nullptr; }
 };
 
 Lock g_mu; Api g_api; OrtEnv* g_env{}; OrtSession *g_det{}, *g_rec{}; OrtMemoryInfo* g_mem{}; bool g_ready{};
@@ -67,10 +64,8 @@ void zeroU8(std::vector<uint8_t>& v, size_t n) {
 }
 void unloadSessions() {
 	if (auto* o = g_api.ort) {
-		if (g_mem) o->ReleaseMemoryInfo(g_mem);
-		if (g_rec) o->ReleaseSession(g_rec);
-		if (g_det) o->ReleaseSession(g_det);
-		if (g_env) o->ReleaseEnv(g_env);
+		if (g_mem) o->ReleaseMemoryInfo(g_mem); if (g_rec) o->ReleaseSession(g_rec);
+		if (g_det) o->ReleaseSession(g_det); if (g_env) o->ReleaseEnv(g_env);
 	}
 	if (g_api.mod) FreeLibrary(g_api.mod);
 	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr; g_ready = false; freeScratch();
@@ -95,8 +90,7 @@ std::wstring toWide(std::string_view u) {
 	int n = MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), nullptr, 0);
 	if (n <= 0) return {};
 	std::wstring o((size_t)n, 0);
-	MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), o.data(), n);
-	return o;
+	MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), o.data(), n); return o;
 }
 bool loadDict(const wchar_t* path) {
 	if (!g_dictOff.empty()) return true;
@@ -107,8 +101,7 @@ bool loadDict(const wchar_t* path) {
 	std::string raw((size_t)sz.QuadPart, 0); DWORD rd = 0;
 	BOOL ok = ReadFile(h, raw.data(), (DWORD)raw.size(), &rd, nullptr); CloseHandle(h);
 	if (!ok || !rd) return false; raw.resize(rd);
-	g_dictBlob.clear(); g_dictBlob.reserve(rd + 64);
-	g_dictOff.clear(); g_dictOff.reserve(7000);
+	g_dictBlob.clear(); g_dictBlob.reserve(rd + 64); g_dictOff.clear(); g_dictOff.reserve(7000);
 	for (size_t i = 0; i < raw.size();) {
 		size_t j = i; while (j < raw.size() && raw[j] != '\n') ++j;
 		size_t len = j - i; if (len && raw[i + len - 1] == '\r') --len;
@@ -142,11 +135,9 @@ bool load() {
 	st = g_api.ort->CreateSessionOptions(&opts);
 	if (st || !opts) { drop(st); unloadSessions(); return false; }
 	// 单线程降峰值 CPU；关 arena/pattern 降空闲
-	g_api.ort->SetIntraOpNumThreads(opts, 1);
-	g_api.ort->SetInterOpNumThreads(opts, 1);
+	g_api.ort->SetIntraOpNumThreads(opts, 1); g_api.ort->SetInterOpNumThreads(opts, 1);
 	g_api.ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC);
-	g_api.ort->DisableCpuMemArena(opts);
-	g_api.ort->DisableMemPattern(opts);
+	g_api.ort->DisableCpuMemArena(opts); g_api.ort->DisableMemPattern(opts);
 	auto fail = [&](OrtStatus* s) { drop(s); if (opts) g_api.ort->ReleaseSessionOptions(opts); unloadSessions(); return false; };
 	st = g_api.ort->CreateSession(g_env, p[1], opts, &g_det);
 	if (st || !g_det) return fail(st);
@@ -163,10 +154,9 @@ struct YSamp {
 	const uint8_t *r0{}, *r1{}; float iy{}, dy{};
 	void set(const uint8_t* p, int w, int h, float fy) noexcept {
 		fy = std::clamp(fy, 0.f, (float)(h - 1));
-		int y0 = (int)fy, y1 = (std::min)(y0 + 1, h - 1);
-		dy = fy - y0; iy = 1.f - dy;
+		int y0 = (int)fy; dy = fy - y0; iy = 1.f - dy;
 		const size_t s = (size_t)w * 4;
-		r0 = p + (size_t)y0 * s; r1 = p + (size_t)y1 * s;
+		r0 = p + (size_t)y0 * s; r1 = p + (size_t)(std::min)(y0 + 1, h - 1) * s;
 	}
 	__forceinline void sample(const Col& c, float& b, float& g, float& r) const noexcept {
 		const uint8_t *a = r0 + (size_t)c.x0 * 4, *b0 = r0 + (size_t)c.x1 * 4;
@@ -271,7 +261,7 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 		for (int y = 0; y < rh; ++y) {
 			const uint8_t* row = im + (size_t)y * w * 4; size_t yo = (size_t)y * tw;
 			for (int x = 0; x < rw; ++x) {
-				const uint8_t* p = row + (size_t)x * 4; size_t i = yo + x;
+				const uint8_t* p = row + x * 4; size_t i = yo + x;
 				rP[i] = p[2]*rM+rA; gP[i] = p[1]*gM+gA; bP[i] = p[0]*bM+bA;
 			}
 		}
@@ -314,12 +304,9 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 	// 仅 rh×rw 会被 BFS 读，整行覆盖无需先清
 	for (int y = 0; y < rh; ++y) {
 		auto* d = g_mask.data() + (size_t)y * mw;
-		for (int x = 0; x < rw; ++x) {
-			uint8_t v = g_tmp[(size_t)y * mw + x];
-			if (y) v |= g_tmp[(size_t)(y - 1) * mw + x];
-			if (y + 1 < rh) v |= g_tmp[(size_t)(y + 1) * mw + x];
-			d[x] = v;
-		}
+		const auto* c = g_tmp.data() + (size_t)y * mw;
+		const auto* u = y ? c - mw : c, *dn = y + 1 < rh ? c + mw : c;
+		for (int x = 0; x < rw; ++x) d[x] = c[x] | u[x] | dn[x];
 	}
 
 	float inv = meta.s > 0.f ? 1.f / meta.s : 1.f;

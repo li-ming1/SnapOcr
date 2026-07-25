@@ -80,12 +80,10 @@ struct Dib {
 };
 
 bool Capture(const RECT& rc, std::vector<uint8_t>& out, int& ow, int& oh) {
-	int W = rc.right - rc.left, H = rc.bottom - rc.top;
-	if (W < 2 || H < 2) return false;
+	int W = rc.right - rc.left, H = rc.bottom - rc.top; if (W < 2 || H < 2) return false;
 	HDC scr = GetDC(nullptr); if (!scr) return false;
 	Dib d; if (!d.create(scr, W, H)) { ReleaseDC(nullptr, scr); return false; }
-	BitBlt(d.dc, 0, 0, W, H, scr, rc.left, rc.top, SRCCOPY | CAPTUREBLT);
-	ReleaseDC(nullptr, scr);
+	BitBlt(d.dc, 0, 0, W, H, scr, rc.left, rc.top, SRCCOPY | CAPTUREBLT); ReleaseDC(nullptr, scr);
 	out.resize((size_t)W * H * 4); std::memcpy(out.data(), d.bits, out.size());
 	Opaque(out.data(), out.size()); ow = W; oh = H; return true;
 }
@@ -94,10 +92,8 @@ void HideToast() { if (g_toast) { KillTimer(g_toast, kTimer); ShowWindow(g_toast
 LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	if (m == WM_TIMER && w == kTimer) { HideToast(); return 0; }
 	if (m == WM_PAINT) {
-		PAINTSTRUCT ps; HDC hdc = BeginPaint(h, &ps);
-		RECT rc; GetClientRect(h, &rc);
-		HBRUSH br = CreateSolidBrush(RGB(32, 32, 36));
-		FillRect(hdc, &rc, br); DeleteObject(br);
+		PAINTSTRUCT ps; HDC hdc = BeginPaint(h, &ps); RECT rc; GetClientRect(h, &rc);
+		HBRUSH br = CreateSolidBrush(RGB(32, 32, 36)); FillRect(hdc, &rc, br); DeleteObject(br);
 		SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(240, 240, 240));
 		if (auto* t = (const wchar_t*)GetWindowLongPtrW(h, GWLP_USERDATA))
 			DrawTextW(hdc, t, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -159,8 +155,7 @@ void Chrome(HDC hdc, const RECT& r, HWND h) {
 	SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(pen);
 	wchar_t lab[40]; wsprintfW(lab, L"%d × %d", r.right - r.left, r.bottom - r.top);
 	int n = lstrlenW(lab), ly = (std::max)((int)r.top - Dpi(h, 22), 4);
-	SetBkMode(hdc, TRANSPARENT);
-	SetTextColor(hdc, 0); TextOutW(hdc, r.left + 7, ly + 1, lab, n);
+	SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, 0); TextOutW(hdc, r.left + 7, ly + 1, lab, n);
 	SetTextColor(hdc, RGB(255, 255, 255)); TextOutW(hdc, r.left + 6, ly, lab, n);
 }
 void Present(HWND h) {
@@ -200,8 +195,7 @@ LRESULT CALLBACK SelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 		if (gS.drag) { gS.b = { GET_X_LPARAM(l), GET_Y_LPARAM(l) }; Present(h); } return 0;
 	case WM_LBUTTONUP:
 		if (gS.drag) {
-			gS.drag = false; ReleaseCapture();
-			gS.b = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+			gS.drag = false; ReleaseCapture(); gS.b = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
 			RECT r = Norm(gS.a, gS.b);
 			RECT scr{ r.left + gS.ox, r.top + gS.oy, r.right + gS.ox, r.bottom + gS.oy };
 			if (scr.right - scr.left >= 2 && scr.bottom - scr.top >= 2) Finish(scr); else Cancel();
@@ -229,8 +223,7 @@ void StartSel() {
 		gS.desk.reset(); gS.back.reset(); ReleaseDC(nullptr, scr);
 		ShowOrb(); Toast(L"OCR 识别失败"); return;
 	}
-	BitBlt(gS.desk.dc, 0, 0, vw, vh, scr, vx, vy, SRCCOPY | CAPTUREBLT);
-	ReleaseDC(nullptr, scr);
+	BitBlt(gS.desk.dc, 0, 0, vw, vh, scr, vx, vy, SRCCOPY | CAPTUREBLT); ReleaseDC(nullptr, scr);
 	g_sel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kSelCls, L"", WS_POPUP,
 		vx, vy, vw, vh, nullptr, nullptr, g_inst, nullptr);
 	Dim({ 0, 0, gS.back.w, gS.back.h });
@@ -309,8 +302,7 @@ void RenderOrb(int size) {
 	if (ok) {
 		std::memset(text.bits, 0, (size_t)size * size * 4);
 		SetBkMode(text.dc, TRANSPARENT); SetTextColor(text.dc, RGB(255, 255, 255));
-		auto of = SelectObject(text.dc, font);
-		RECT tr{ 0, 0, size, size };
+		auto of = SelectObject(text.dc, font); RECT tr{ 0, 0, size, size };
 		DrawTextW(text.dc, L"文", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 		SelectObject(text.dc, of); BlendText(px, text.px(), size);
 	}
@@ -388,8 +380,7 @@ void ShowOrb() {
 }
 void HideOrb() { if (g_orb) ShowWindow(g_orb, SW_HIDE); }
 void CreateOrb() {
-	int size = Dpi(nullptr, 52); RenderOrb(size);
-	RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+	int size = Dpi(nullptr, 52); RenderOrb(size); RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
 	int x = work.right - size - Dpi(nullptr, 16), y = work.bottom - size - Dpi(nullptr, 96);
 	g_orb = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
 		kOrbCls, L"SnapOcr", WS_POPUP, x, y, size, size, nullptr, nullptr, g_inst, nullptr);
@@ -412,12 +403,9 @@ bool Reg(HINSTANCE inst) {
 int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 	g_inst = inst;
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-	if (!Reg(inst)) return 1;
-	CreateOrb();
+	if (!Reg(inst)) return 1; CreateOrb();
 	MSG msg{};
 	while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-	if (g_sel) DestroyWindow(g_sel);
-	if (g_toast) DestroyWindow(g_toast);
-	OcrShutdown();
-	return (int)msg.wParam;
+	if (g_sel) DestroyWindow(g_sel); if (g_toast) DestroyWindow(g_toast);
+	OcrShutdown(); return (int)msg.wParam;
 }
