@@ -86,8 +86,7 @@ bool fileOk(const wchar_t* p) {
 std::wstring toWide(std::string_view u) {
 	if (u.empty()) return {};
 	int n = MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), nullptr, 0);
-	if (n <= 0) return {};
-	std::wstring o((size_t)n, 0);
+	if (n <= 0) return {}; std::wstring o((size_t)n, 0);
 	MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), o.data(), n); return o;
 }
 bool loadDict(const wchar_t* path) {
@@ -148,8 +147,7 @@ bool load() {
 struct YSamp {
 	const uint8_t *r0{}, *r1{}; float iy{}, dy{};
 	void set(const uint8_t* p, int w, int h, float fy) noexcept {
-		fy = std::clamp(fy, 0.f, (float)(h - 1));
-		int y0 = (int)fy; dy = fy - y0; iy = 1.f - dy;
+		fy = std::clamp(fy, 0.f, (float)(h - 1)); int y0 = (int)fy; dy = fy - y0; iy = 1.f - dy;
 		const size_t s = (size_t)w * 4;
 		r0 = p + (size_t)y0 * s; r1 = p + (size_t)(std::min)(y0 + 1, h - 1) * s;
 	}
@@ -162,8 +160,7 @@ struct YSamp {
 	}
 };
 void buildCols(int n, float xBase, float sx, int sw) {
-	g_cols.resize((size_t)n);
-	const float lim = (float)(sw - 1);
+	g_cols.resize((size_t)n); const float lim = (float)(sw - 1);
 	for (int x = 0; x < n; ++x) {
 		float fx = std::clamp(xBase + (x + .5f) * sx - .5f, 0.f, lim);
 		int x0 = (int)fx, x1 = (std::min)(x0 + 1, sw - 1); float dx = fx - x0;
@@ -184,8 +181,7 @@ bool ortRun(OrtSession* sess, const int64_t shape[4], OrtVal& hold, float*& data
 	st = g_api.ort->GetTensorMutableData(hold.v, reinterpret_cast<void**>(&data));
 	if (st || !data) { drop(st); return false; }
 	OrtTensorTypeAndShapeInfo* info{};
-	st = g_api.ort->GetTensorTypeAndShape(hold.v, &info);
-	if (st || !info) { drop(st); return false; }
+	st = g_api.ort->GetTensorTypeAndShape(hold.v, &info); if (st || !info) { drop(st); return false; }
 	g_api.ort->GetDimensionsCount(info, &dn); if (dn > 4) dn = 4;
 	g_api.ort->GetDimensions(info, dims, dn); g_api.ort->ReleaseTensorTypeAndShapeInfo(info);
 	return true;
@@ -197,14 +193,13 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	bw = (std::min)(bw, sw - x0); bh = (std::min)(bh, sh - y0); if (bw <= 0 || bh <= 0) return 0;
 	int recW = std::clamp((int)std::ceil(kRecH * (float)bw / bh), 8, kRecMaxW);
 	size_t plane = (size_t)kRecH * recW; g_ten.resize(plane * 3);
-	float *bp = g_ten.data(), *gp = bp + plane, *rp = gp + plane;
-	constexpr float kS = 2.f / 255.f;
+	float *bp = g_ten.data(), *gp = bp + plane, *rp = gp + plane; constexpr float kS = 2.f / 255.f;
 	float sx = (float)bw / recW, sy = (float)bh / kRecH;
-	buildCols(recW, (float)x0, sx, sw); YSamp ys;
+	buildCols(recW, (float)x0, sx, sw); YSamp ys; const Col* cols = g_cols.data();
 	for (int y = 0; y < kRecH; ++y) {
 		ys.set(im, sw, sh, y0 + (y + .5f) * sy - .5f); size_t yo = (size_t)y * recW;
 		for (int x = 0; x < recW; ++x) {
-			float b, g, r; ys.sample(g_cols[(size_t)x], b, g, r);
+			float b, g, r; ys.sample(cols[x], b, g, r);
 			size_t i = yo + x; bp[i] = b * kS - 1.f; gp[i] = g * kS - 1.f; rp[i] = r * kS - 1.f;
 		}
 	}
@@ -216,8 +211,7 @@ void ctc(const float* d, int T, int C) {
 	for (int t = 0; t < T; ++t) {
 		const float* row = d + (size_t)t * C; int mi = 0; float mp = row[0];
 		for (int c = 1; c < C; ++c) if (row[c] > mp) { mp = row[c]; mi = c; }
-		if (mi && mi != last && mi <= n) g_line += dictAt(mi - 1);
-		last = mi;
+		if (mi && mi != last && mi <= n) g_line += dictAt(mi - 1); last = mi;
 	}
 }
 bool runRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
@@ -232,12 +226,10 @@ bool runRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 }
 Meta fillDet(const uint8_t* im, int w, int h) {
 	Meta m{}; if (w <= 0 || h <= 0) return m;
-	int ms = (std::max)(w, h);
-	float s = ms > kDetMax ? (float)kDetMax / ms : 1.f;
+	int ms = (std::max)(w, h); float s = ms > kDetMax ? (float)kDetMax / ms : 1.f;
 	int rw = (std::max)(1, (int)std::lround(w * s)), rh = (std::max)(1, (int)std::lround(h * s));
 	int tw = ((rw + kStride - 1) / kStride) * kStride, th = ((rh + kStride - 1) / kStride) * kStride;
-	size_t plane = (size_t)th * tw;
-	g_ten.resize(plane * 3);
+	size_t plane = (size_t)th * tw; g_ten.resize(plane * 3);
 	// 无 stride pad 时整块写满，跳过清零
 	if (tw != rw || th != rh) std::memset(g_ten.data(), 0, plane * 3 * sizeof(float));
 	m = { th, tw, rh, rw, s };
@@ -247,19 +239,18 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 	float *rP = g_ten.data(), *gP = rP + plane, *bP = gP + plane;
 	if (s == 1.f && rw == w && rh == h) {
 		for (int y = 0; y < rh; ++y) {
-			const uint8_t* row = im + (size_t)y * w * 4; size_t yo = (size_t)y * tw;
-			for (int x = 0; x < rw; ++x) {
-				const uint8_t* p = row + x * 4; size_t i = yo + x;
+			const uint8_t* p = im + (size_t)y * w * 4; size_t i = (size_t)y * tw;
+			for (int x = 0; x < rw; ++x, p += 4, ++i) {
 				rP[i] = p[2]*rM+rA; gP[i] = p[1]*gM+gA; bP[i] = p[0]*bM+bA;
 			}
 		}
 		return m;
 	}
-	float inv = 1.f / s; buildCols(rw, 0.f, inv, w); YSamp ys;
+	float inv = 1.f / s; buildCols(rw, 0.f, inv, w); YSamp ys; const Col* cols = g_cols.data();
 	for (int y = 0; y < rh; ++y) {
 		ys.set(im, w, h, (y + .5f) * inv - .5f); size_t yo = (size_t)y * tw;
 		for (int x = 0; x < rw; ++x) {
-			float b, g, r; ys.sample(g_cols[(size_t)x], b, g, r);
+			float b, g, r; ys.sample(cols[x], b, g, r);
 			size_t i = yo + x; rP[i] = r*rM+rA; gP[i] = g*gM+gA; bP[i] = b*bM+bA;
 		}
 	}
@@ -268,8 +259,7 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int oh) {
 	g_boxes.clear();
 	int rh = (std::min)(meta.rh, mh), rw = (std::min)(meta.rw, mw);
-	if (rh <= 0 || rw <= 0 || !prob) return;
-	size_t n = (size_t)mh * mw;
+	if (rh <= 0 || rw <= 0 || !prob) return; size_t n = (size_t)mh * mw;
 	// mask 在 rh×rw 内会被阈值整块覆盖；vis 必须清零
 	if (g_mask.size() != n) g_mask.resize(n); zeroU8(g_vis, n);
 	for (int y = 0; y < rh; ++y) {
@@ -281,14 +271,14 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 	if (g_tmp.size() != n) g_tmp.resize(n);
 	for (int y = 0; y < rh; ++y) {
 		auto* s = g_mask.data() + (size_t)y * mw; auto* d = g_tmp.data() + (size_t)y * mw;
-		for (int x = 0; x < rw; ++x) {
-			uint8_t v = s[x]; if (x) v |= s[x - 1]; if (x + 1 < rw) v |= s[x + 1]; d[x] = v;
-		}
+		if (rw == 1) { d[0] = s[0]; continue; }
+		d[0] = s[0] | s[1];
+		for (int x = 1; x < rw - 1; ++x) d[x] = s[x - 1] | s[x] | s[x + 1];
+		d[rw - 1] = s[rw - 2] | s[rw - 1];
 	}
 	// 仅 rh×rw 会被 BFS 读，整行覆盖无需先清
 	for (int y = 0; y < rh; ++y) {
-		auto* d = g_mask.data() + (size_t)y * mw;
-		const auto* c = g_tmp.data() + (size_t)y * mw;
+		auto* d = g_mask.data() + (size_t)y * mw; const auto* c = g_tmp.data() + (size_t)y * mw;
 		const auto* u = y ? c - mw : c, *dn = y + 1 < rh ? c + mw : c;
 		for (int x = 0; x < rw; ++x) d[x] = c[x] | u[x] | dn[x];
 	}
@@ -311,8 +301,8 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 				for (int k = 0; k < 8; ++k) {
 					int ny = cy + dy[k], nx = cx + dx[k];
 					if ((unsigned)ny >= (unsigned)rh || (unsigned)nx >= (unsigned)rw) continue;
-					size_t ni = (size_t)ny * mw + nx;
-					if (mask[ni] && !vis[ni]) { vis[ni] = 1; g_q.push_back((int)ni); }
+					int ni = ny * mw + nx;
+					if (mask[ni] && !vis[ni]) { vis[ni] = 1; g_q.push_back(ni); }
 				}
 			}
 			if (area < kMinArea || sc / (std::max)(area, 1) < kBoxT) continue;
