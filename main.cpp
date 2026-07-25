@@ -71,15 +71,6 @@ struct Dib {
 	explicit operator bool() const noexcept { return bits != nullptr; }
 };
 
-bool Capture(const RECT& rc, std::vector<uint8_t>& out, int& ow, int& oh) {
-	int W = rc.right - rc.left, H = rc.bottom - rc.top; if (W < 2 || H < 2) return false;
-	HDC scr = GetDC(nullptr); if (!scr) return false;
-	Dib d; if (!d.create(scr, W, H)) { ReleaseDC(nullptr, scr); return false; }
-	BitBlt(d.dc, 0, 0, W, H, scr, rc.left, rc.top, SRCCOPY | CAPTUREBLT); ReleaseDC(nullptr, scr);
-	out.resize((size_t)W * H * 4); std::memcpy(out.data(), d.bits, out.size());
-	Opaque(out.data(), out.size()); ow = W; oh = H; return true;
-}
-
 LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	if (m == WM_TIMER && w == kTimer) { if (g_toast) { KillTimer(g_toast, kTimer); ShowWindow(g_toast, SW_HIDE); } return 0; }
 	if (m == WM_PAINT) {
@@ -112,90 +103,73 @@ struct Sel { bool drag{}, has{}; POINT a{}, b{}; RECT last{}; int ox{}, oy{}; Di
 RECT Norm(POINT p, POINT q) noexcept {
 	return { (std::min)(p.x, q.x), (std::min)(p.y, q.y), (std::max)(p.x, q.x), (std::max)(p.y, q.y) };
 }
-void Inflate(RECT& r, int pad, int mw, int mh) noexcept {
-	r.left = (std::max)(0L, r.left - pad); r.top = (std::max)(0L, r.top - pad);
-	r.right = (std::min)((LONG)mw, r.right + pad); r.bottom = (std::min)((LONG)mh, r.bottom + pad);
-}
 void Dim(const RECT& a) {
-	auto* d = (uint32_t*)gS.back.bits; auto* s = (const uint32_t*)gS.desk.bits;
-	if (!d || !s) return;
-	const int st = gS.back.w; const LONG w = a.right - a.left, v4 = w & ~3;
-	const __m128i mul = _mm_set1_epi16(kDim << 8), z = _mm_setzero_si128(), am = _mm_set1_epi32(0xFF000000);
-	for (LONG y = a.top; y < a.bottom; ++y) {
-		auto* dr = d + (size_t)y * st + a.left; auto* sr = s + (size_t)y * st + a.left;
-		for (LONG x = 0; x < v4; x += 4, dr += 4, sr += 4) {
-			__m128i sv = _mm_loadu_si128((const __m128i*)sr), al = _mm_and_si128(sv, am);
-			__m128i dm = _mm_packus_epi16(_mm_mulhi_epu16(_mm_unpacklo_epi8(sv, z), mul),
-				_mm_mulhi_epu16(_mm_unpackhi_epi8(sv, z), mul));
-			_mm_storeu_si128((__m128i*)dr, _mm_or_si128(_mm_andnot_si128(am, dm), al));
-		}
-		for (LONG x = v4; x < w; ++x, ++dr, ++sr) {
-			uint32_t c = *sr;
-			*dr = (c & 0xFF000000u) | (uint32_t(((c >> 16 & 0xFF) * kDim) >> 8) << 16)
-				| (uint32_t(((c >> 8 & 0xFF) * kDim) >> 8) << 8) | uint32_t((c & 0xFF) * kDim >> 8);
+		auto* d = (uint32_t*)gS.back.bits; auto* s = (const uint32_t*)gS.desk.bits;
+		if (!d || !s) return;
+		const int st = gS.back.w; const LONG w = a.right - a.left, v4 = w & ~3;
+		const __m128i mul = _mm_set1_epi16(kDim << 8), z = _mm_setzero_si128(), am = _mm_set1_epi32(0xFF000000);
+		for (LONG y = a.top; y < a.bottom; ++y) {
+			auto* dr = d + (size_t)y * st + a.left; auto* sr = s + (size_t)y * st + a.left;
+			for (LONG x = 0; x < v4; x += 4, dr += 4, sr += 4) {
+				__m128i sv = _mm_loadu_si128((const __m128i*)sr), al = _mm_and_si128(sv, am);
+				__m128i dm = _mm_packus_epi16(_mm_mulhi_epu16(_mm_unpacklo_epi8(sv, z), mul),
+					_mm_mulhi_epu16(_mm_unpackhi_epi8(sv, z), mul));
+				_mm_storeu_si128((__m128i*)dr, _mm_or_si128(_mm_andnot_si128(am, dm), al));
+			}
+			for (LONG x = v4; x < w; ++x, ++dr, ++sr) {
+				uint32_t c = *sr;
+				*dr = (c & 0xFF000000u) | (uint32_t(((c >> 16 & 0xFF) * kDim) >> 8) << 16)
+					| (uint32_t(((c >> 8 & 0xFF) * kDim) >> 8) << 8) | uint32_t((c & 0xFF) * kDim >> 8);
+			}
 		}
 	}
-}
-void Clear(const RECT& a) {
-	auto* d = (uint32_t*)gS.back.bits; auto* s = (const uint32_t*)gS.desk.bits;
-	if (!d || !s) return;
-	size_t rb = (size_t)(a.right - a.left) * 4; int st = gS.back.w;
-	for (LONG y = a.top; y < a.bottom; ++y) { size_t o = (size_t)y * st + a.left; std::memcpy(d + o, s + o, rb); }
-}
-void Chrome(HDC hdc, const RECT& r, HWND h) {
-	int bd = (std::max)(2, Dpi(h, 2));
-	HPEN pen = CreatePen(PS_SOLID, bd, RGB(64, 158, 255));
-	auto op = SelectObject(hdc, pen), ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-	Rectangle(hdc, r.left, r.top, r.right, r.bottom);
-	SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(pen);
-}
-void Present(HWND h) {
-	if (!gS.desk || !gS.back) return;
-	RECT sel{}; bool has = false;
-	if (gS.drag || gS.has) { sel = Norm(gS.a, gS.b); has = sel.right > sel.left && sel.bottom > sel.top; }
-	int pad = Dpi(h, 6);
-	RECT dirty{ INT_MAX, INT_MAX, INT_MIN, INT_MIN };
-	auto add = [&](RECT r) { Inflate(r, pad, gS.back.w, gS.back.h);
-		dirty.left = (std::min)(dirty.left, r.left); dirty.top = (std::min)(dirty.top, r.top);
-		dirty.right = (std::max)(dirty.right, r.right); dirty.bottom = (std::max)(dirty.bottom, r.bottom); };
+	void Present(HWND h) {
+		if (!gS.desk || !gS.back) return;
+		RECT sel{}; bool has = false;
+		if (gS.drag || gS.has) { sel = Norm(gS.a, gS.b); has = sel.right > sel.left && sel.bottom > sel.top; }
+		int pad = Dpi(h, 6); int mw = gS.back.w, mh = gS.back.h;
+		RECT dirty{ INT_MAX, INT_MAX, INT_MIN, INT_MIN };
+		auto add = [&](RECT r) {
+			r.left = (std::max)(0L, r.left - pad); r.top = (std::max)(0L, r.top - pad);
+			r.right = (std::min)((LONG)mw, r.right + pad); r.bottom = (std::min)((LONG)mh, r.bottom + pad);
+			dirty.left = (std::min)(dirty.left, r.left); dirty.top = (std::min)(dirty.top, r.top);
+			dirty.right = (std::max)(dirty.right, r.right); dirty.bottom = (std::max)(dirty.bottom, r.bottom); };
 	if (gS.has) add(gS.last); if (has) add(sel);
 	HDC hdc = GetDC(h); if (!hdc) return;
 	if (dirty.right > dirty.left) {
-		Dim(dirty);
-		if (has) {
-			RECT c{ (std::max)(0L, sel.left), (std::max)(0L, sel.top),
-				(std::min)((LONG)gS.back.w, sel.right), (std::min)((LONG)gS.back.h, sel.bottom) };
-			if (c.right > c.left && c.bottom > c.top) { Clear(c); Chrome(gS.back.dc, sel, h); }
-		}
-		BitBlt(hdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
-			gS.back.dc, dirty.left, dirty.top, SRCCOPY);
-	} else BitBlt(hdc, 0, 0, gS.back.w, gS.back.h, gS.back.dc, 0, 0, SRCCOPY);
+			Dim(dirty);
+			if (has) {
+				RECT c{ (std::max)(0L, sel.left), (std::max)(0L, sel.top),
+					(std::min)((LONG)mw, sel.right), (std::min)((LONG)mh, sel.bottom) };
+				if (c.right > c.left && c.bottom > c.top) {
+					auto* d = (uint32_t*)gS.back.bits; auto* s = (const uint32_t*)gS.desk.bits;
+					size_t rb = (size_t)(c.right - c.left) * 4; int st = gS.back.w;
+					for (LONG y = c.top; y < c.bottom; ++y) { size_t o = (size_t)y * st + c.left; std::memcpy(d + o, s + o, rb); }
+					int bd = (std::max)(2, Dpi(h, 2)); HPEN pen = CreatePen(PS_SOLID, bd, RGB(64, 158, 255));
+					auto op = SelectObject(gS.back.dc, pen), ob = SelectObject(gS.back.dc, GetStockObject(NULL_BRUSH));
+					Rectangle(gS.back.dc, sel.left, sel.top, sel.right, sel.bottom);
+					SelectObject(gS.back.dc, ob); SelectObject(gS.back.dc, op); DeleteObject(pen);
+				}
+			}
+			BitBlt(hdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+				gS.back.dc, dirty.left, dirty.top, SRCCOPY);
+		} else BitBlt(hdc, 0, 0, mw, mh, gS.back.dc, 0, 0, SRCCOPY);
 	ReleaseDC(h, hdc); gS.has = has; gS.last = has ? sel : RECT{};
 }
-void Tear() { if (g_sel) { DestroyWindow(g_sel); g_sel = nullptr; } gS.desk.reset(); gS.back.reset(); }
+void Tear() { if (g_sel) DestroyWindow(g_sel); }
 
 struct Orb { bool drag{}, moved{}, pending{}; POINT d0{}, w0{}; int dstX{}, dstY{}; Dib dib; uint32_t lastT{}; } gO;
 
 void PresentOrb(HWND h, int x, int y) {
-	if (!gO.dib) return;
-	uint32_t now = GetTickCount(), dt = now - gO.lastT;
-	if (dt < 16) { gO.pending = true; return; }
-	gO.lastT = now; gO.pending = false;
-	int sz = gO.dib.w; POINT dst{ x, y }, src{}; SIZE ssz{ sz, sz };
-	BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-	UpdateLayeredWindow(h, nullptr, &dst, &ssz, gO.dib.dc, &src, 0, &bf, ULW_ALPHA);
-}
-void Snap(HWND h) {
-	RECT wr; GetWindowRect(h, &wr);
-	int w = wr.right - wr.left, ht = wr.bottom - wr.top, x = wr.left, y = wr.top, m = Dpi(h, 4), half = w / 2;
-	MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
-	const RECT& wa = mi.rcWork;
-	if (x + half < wa.left + half) x = wa.left - half + m;
-	else if (x + half > wa.right - half) x = wa.right - half - m;
-	if (y < wa.top + m) y = wa.top + m; else if (y + ht > wa.bottom - m) y = wa.bottom - ht - m;
-	PresentOrb(h, x, y);
-}
-void ShowOrb() {
+		if (!gO.dib) return;
+		uint32_t now = GetTickCount(), dt = now - gO.lastT;
+		if (dt < 16) { gO.pending = true; return; }
+		gO.lastT = now; gO.pending = false;
+		int sz = gO.dib.w; POINT dst{ x, y }, src{}; SIZE ssz{ sz, sz };
+		BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+		UpdateLayeredWindow(h, nullptr, &dst, &ssz, gO.dib.dc, &src, 0, &bf, ULW_ALPHA);
+	}
+	void ShowOrb() {
 	if (!g_orb) return; RECT wr; GetWindowRect(g_orb, &wr);
 	PresentOrb(g_orb, wr.left, wr.top); ShowWindow(g_orb, SW_SHOWNOACTIVATE);
 }
@@ -215,19 +189,29 @@ void OcrAsync(std::vector<uint8_t> px, int w, int h) {
 	else delete job;
 }
 void Finish(const RECT& scr) {
-	std::vector<uint8_t> px;
-	int L = scr.left - gS.ox, T = scr.top - gS.oy, R = scr.right - gS.ox, B = scr.bottom - gS.oy;
-	int w = R - L, h = B - T; bool ok = false;
-	if (gS.desk && w >= 2 && h >= 2 && L >= 0 && T >= 0 && R <= gS.desk.w && B <= gS.desk.h) {
-		px.resize((size_t)w * h * 4);
-		size_t rb = (size_t)w * 4, ss = (size_t)gS.desk.w * 4;
-		auto* dst = px.data(); auto* row = gS.desk.px() + (size_t)T * ss + (size_t)L * 4;
-		for (int y = 0; y < h; ++y) { std::memcpy(dst, row, rb); dst += rb; row += ss; }
-		Opaque(px.data(), px.size()); ok = true;
+		std::vector<uint8_t> px;
+		int L = scr.left - gS.ox, T = scr.top - gS.oy, R = scr.right - gS.ox, B = scr.bottom - gS.oy;
+		int w = R - L, h = B - T; bool ok = false;
+		if (gS.desk && w >= 2 && h >= 2 && L >= 0 && T >= 0 && R <= gS.desk.w && B <= gS.desk.h) {
+			px.resize((size_t)w * h * 4);
+			size_t rb = (size_t)w * 4, ss = (size_t)gS.desk.w * 4;
+			auto* dst = px.data(); auto* row = gS.desk.px() + (size_t)T * ss + (size_t)L * 4;
+			for (int y = 0; y < h; ++y) { std::memcpy(dst, row, rb); dst += rb; row += ss; }
+			Opaque(px.data(), px.size()); ok = true;
+		}
+		Tear(); if (!ok) {
+			Sleep(30); w = scr.right - scr.left; h = scr.bottom - scr.top;
+			if (w >= 2 && h >= 2) {
+				HDC scr2 = GetDC(nullptr);
+				if (scr2) { Dib d; if (d.create(scr2, w, h)) {
+					BitBlt(d.dc, 0, 0, w, h, scr2, scr.left, scr.top, SRCCOPY | CAPTUREBLT);
+					px.resize((size_t)w * h * 4); std::memcpy(px.data(), d.bits, px.size());
+					Opaque(px.data(), px.size()); ok = true;
+				} ReleaseDC(nullptr, scr2); }
+			}
+		}
+		ShowOrb(); if (!ok) Toast(L"OCR 识别失败"); else OcrAsync(std::move(px), w, h);
 	}
-	Tear(); if (!ok) { Sleep(30); ok = Capture(scr, px, w, h); }
-	ShowOrb(); if (!ok) Toast(L"OCR 识别失败"); else OcrAsync(std::move(px), w, h);
-}
 
 void StartSel() {
 	if (g_sel) return;
@@ -267,7 +251,16 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 		if (gO.drag) {
 			gO.drag = false; ReleaseCapture(); KillTimer(h, 1);
 			if (gO.pending) { gO.pending = false; gO.lastT = 0; PresentOrb(h, gO.dstX, gO.dstY); }
-			if (gO.moved) Snap(h); else { if (g_orb) ShowWindow(g_orb, SW_HIDE); StartSel(); }
+			if (gO.moved) {
+					RECT wr; GetWindowRect(h, &wr);
+					int sw = wr.right - wr.left, ht = wr.bottom - wr.top, x = wr.left, y = wr.top, m = Dpi(h, 4), half = sw / 2;
+					MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
+					const RECT& wa = mi.rcWork;
+					if (x + half < wa.left + half) x = wa.left - half + m;
+					else if (x + half > wa.right - half) x = wa.right - half - m;
+					if (y < wa.top + m) y = wa.top + m; else if (y + ht > wa.bottom - m) y = wa.bottom - ht - m;
+					PresentOrb(h, x, y);
+				} else { if (g_orb) ShowWindow(g_orb, SW_HIDE); StartSel(); }
 		}
 		return 0;
 	case WM_RBUTTONUP: PostQuitMessage(0); return 0;

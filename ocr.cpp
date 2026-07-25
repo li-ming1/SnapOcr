@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -26,22 +25,19 @@ constexpr int kRecH = 48, kRecMaxW = 1280;
 constexpr const char *kIn = "x", *kOut = "fetch_name_0";
 
 struct Api { HMODULE mod{}; const OrtApi* ort{}; };
+Api g_api; OrtEnv* g_env{}; OrtSession *g_det{}, *g_rec{}; OrtMemoryInfo* g_mem{}; bool g_ready{};
 struct OrtVal {
-	const OrtApi* a{}; OrtValue* v{};
+	OrtValue* v{};
 	~OrtVal() { reset(); }
 	OrtVal() = default;
-	OrtVal(const OrtApi* api, OrtValue* x) : a(api), v(x) {}
 	OrtVal(const OrtVal&) = delete; OrtVal& operator=(const OrtVal&) = delete;
-	OrtVal(OrtVal&& o) noexcept : a(o.a), v(std::exchange(o.v, nullptr)) {}
-	OrtVal& operator=(OrtVal&& o) noexcept {
-		std::swap(a, o.a); std::swap(v, o.v); return *this;
-	}
-	void reset() { if (v && a) a->ReleaseValue(v); v = nullptr; a = nullptr; }
+	OrtVal(OrtVal&& o) noexcept : v(std::exchange(o.v, nullptr)) {}
+	OrtVal& operator=(OrtVal&& o) noexcept { std::swap(v, o.v); return *this; }
+	void reset() { if (v) g_api.ort->ReleaseValue(v); v = nullptr; }
 	OrtValue** put() { return &v; } explicit operator bool() const { return v != nullptr; }
 };
 
-Api g_api; OrtEnv* g_env{}; OrtSession *g_det{}, *g_rec{}; OrtMemoryInfo* g_mem{}; bool g_ready{};
-std::vector<float> g_ten; std::vector<uint8_t> g_mask, g_tmp; std::vector<int> g_q;
+std::vector<float> g_ten; std::vector<uint8_t> g_mask; std::vector<int> g_q;
 std::string g_line, g_text, g_dictBlob; std::vector<uint32_t> g_dictOff;
 struct Box { int x0, y0, x1, y1; };
 struct Meta { int th, tw, rh, rw; float s; };
@@ -54,7 +50,7 @@ void drop(OrtStatus* s) { if (s && g_api.ort) g_api.ort->ReleaseStatus(s); }
 // 识别后仅 clear 复用容量；卸模型时 shrink 降常驻
 void freeScratch(bool hard = false) {
 	auto z = [&](auto& v) { v.clear(); if (hard) v.shrink_to_fit(); };
-	z(g_ten); z(g_mask); z(g_tmp); z(g_q); z(g_line); z(g_text); z(g_boxes); z(g_cols);
+	z(g_ten); z(g_mask); z(g_q); z(g_line); z(g_text); z(g_boxes); z(g_cols);
 }
 void unloadSessions() {
 	if (auto* o = g_api.ort) {
@@ -78,12 +74,7 @@ bool fileOk(const wchar_t* p) {
 	DWORD a = GetFileAttributesW(p);
 	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
-std::wstring toWide(std::string_view u) {
-	if (u.empty()) return {};
-	int n = MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), nullptr, 0);
-	if (n <= 0) return {}; std::wstring o((size_t)n, 0);
-	MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), o.data(), n); return o;
-}
+
 bool loadDict(const wchar_t* path) {
 	if (!g_dictOff.empty()) return true;
 	HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -105,9 +96,7 @@ bool loadDict(const wchar_t* path) {
 	}
 	return !g_dictOff.empty();
 }
-std::string_view dictAt(int i) {
-	return (i < 0 || i >= (int)g_dictOff.size()) ? std::string_view{} : g_dictBlob.data() + g_dictOff[(size_t)i];
-}
+
 bool load() {
 	if (g_ready) return true;
 	wchar_t dir[MAX_PATH]{}, p[4][MAX_PATH]{};
@@ -165,16 +154,16 @@ void buildCols(int n, float xBase, float sx, int sw) {
 }
 
 bool ortRun(OrtSession* sess, const int64_t shape[4], OrtVal& hold, float*& data, int64_t* dims, size_t& dn) {
-	OrtVal in{ g_api.ort, nullptr };
+	OrtVal in;
 	OrtStatus* st = g_api.ort->CreateTensorWithDataAsOrtValue(
 		g_mem, g_ten.data(), g_ten.size() * sizeof(float),
 		shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, in.put());
 	if (st || !in) { drop(st); return false; }
 	const char *inN[] = { kIn }, *outN[] = { kOut };
-	hold = OrtVal{ g_api.ort, nullptr };
-	st = g_api.ort->Run(sess, nullptr, inN, &in.v, 1, outN, 1, hold.put());
-	in.reset(); if (st || !hold) { drop(st); return false; }
-	st = g_api.ort->GetTensorMutableData(hold.v, reinterpret_cast<void**>(&data));
+	hold.reset();
+		st = g_api.ort->Run(sess, nullptr, inN, &in.v, 1, outN, 1, hold.put());
+		in.reset(); if (st || !hold) { drop(st); return false; }
+		st = g_api.ort->GetTensorMutableData(hold.v, reinterpret_cast<void**>(&data));
 	if (st || !data) { drop(st); return false; }
 	OrtTensorTypeAndShapeInfo* info{};
 	st = g_api.ort->GetTensorTypeAndShape(hold.v, &info); if (st || !info) { drop(st); return false; }
@@ -209,7 +198,7 @@ void ctc(const float* d, int T, int C) {
 		int mi = 0; float mp = row[0];
 		const float* p = row + 1;
 		for (int c = 1; c < C; ++c, ++p) if (*p > mp) { mp = *p; mi = c; }
-		if (mi && mi != last && mi <= n) g_line += dictAt(mi - 1); last = mi;
+		if (mi && mi != last && mi <= n) g_line += g_dictBlob.data() + g_dictOff[(size_t)(mi - 1)]; last = mi;
 	}
 }
 bool runRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
@@ -260,10 +249,10 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 	int rh = (std::min)(meta.rh, mh), rw = (std::min)(meta.rw, mw);
 	// 仅 rh×mw 会被访问（x 用 mw 跨度），不必按 mh 分配/清零
 	if (rh <= 0 || rw <= 0 || !prob) return; size_t n = (size_t)rh * mw;
-	if (g_mask.size() != n) g_mask.resize(n); if (g_tmp.size() != n) g_tmp.resize(n);
-	// 阈值 + 水平膨胀融合：滑动窗口，直接写 g_tmp，省去 g_mask 中间写入
+	if (g_mask.size() < 2 * n) g_mask.resize(2 * n); auto* tmp = g_mask.data() + n;
+	// 阈值 + 水平膨胀融合：滑动窗口，直接写 tmp（g_mask 后半段）
 	for (int y = 0; y < rh; ++y) {
-		const float* pr = prob + (size_t)y * mw; auto* d = g_tmp.data() + (size_t)y * mw;
+		const float* pr = prob + (size_t)y * mw; auto* d = tmp + (size_t)y * mw;
 		uint8_t prev = 0;
 		for (int x = 0; x < rw; ++x) {
 			uint8_t cur = pr[x] > kDetT, nxt = (x + 1 < rw) ? (uint8_t)(pr[x + 1] > kDetT) : 0;
@@ -271,7 +260,7 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 		}
 	}
 	// 垂直膨胀：边界行自引用（OR 自身 = 无操作），单循环统一处理
-	auto* md = g_mask.data(); const auto* td = g_tmp.data();
+	auto* md = g_mask.data(); const auto* td = tmp;
 	for (int y = 0; y < rh; ++y) {
 		auto* d = md + (size_t)y * mw; const auto* c = td + (size_t)y * mw;
 		const auto* u = y ? c - mw : c, *b = y < rh - 1 ? c + mw : c;
@@ -309,23 +298,10 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 				std::clamp((int)std::ceil((maxX + 1 + px) * inv), 0, ow), std::clamp((int)std::ceil((maxY + 1 + py) * inv), 0, oh) };
 			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) g_boxes.push_back(b);
 		}
-	for (size_t i = 1; i < g_boxes.size(); ++i) {
-		Box key = g_boxes[i]; int ky = (key.y0 + key.y1) / 2; size_t j = i;
-		while (j > 0) {
-			Box& p = g_boxes[j - 1]; int py = (p.y0 + p.y1) / 2;
-			if (!(std::abs(py - ky) > 10 ? ky < py : key.x0 < p.x0)) break;
-			g_boxes[j] = p; --j;
-		}
-		g_boxes[j] = key;
-	}
-}
-bool detect(const uint8_t* im, int w, int h) {
-	g_boxes.clear(); if (!g_det || !g_api.ort) return false;
-	auto meta = fillDet(im, w, h); if (meta.th <= 0) return false;
-	const int64_t shape[4] = { 1, 3, meta.th, meta.tw };
-	OrtVal hold; float* od{}; int64_t dims[4]{}; size_t dn{};
-	if (!ortRun(g_det, shape, hold, od, dims, dn) || dn < 4 || dims[2] <= 0 || dims[3] <= 0) return false;
-	fromProb(od, (int)dims[2], (int)dims[3], meta, w, h); return !g_boxes.empty();
+	std::sort(g_boxes.begin(), g_boxes.end(), [](const Box& a, const Box& b) {
+			int ay = (a.y0 + a.y1) / 2, by = (b.y0 + b.y1) / 2;
+			return std::abs(ay - by) > 10 ? ay < by : a.x0 < b.x0;
+		});
 }
 
 } // namespace
@@ -341,14 +317,27 @@ OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	if (w <= 0 || h <= 0 || !bgra || bytes < (size_t)w * h * 4) { out.status = OcrStatus::Failed; return out; }
 	Lock lock;
 	if (!load()) { out.status = OcrStatus::Unavailable; return out; }
-	g_text.clear(); g_text.reserve(256); detect(bgra, w, h);
+	g_text.clear(); g_text.reserve(256);
+	if (g_det && g_api.ort) {
+		auto meta = fillDet(bgra, w, h);
+		if (meta.th > 0) {
+			const int64_t shape[4] = { 1, 3, meta.th, meta.tw };
+			OrtVal hold; float* od{}; int64_t dims[4]{}; size_t dn{};
+			if (ortRun(g_det, shape, hold, od, dims, dn) && dn >= 4 && dims[2] > 0 && dims[3] > 0)
+				fromProb(od, (int)dims[2], (int)dims[3], meta, w, h);
+		}
+	}
 	for (auto& b : g_boxes) {
 		int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
 		if (bw < 2 || bh < 2 || !runRec(bgra, w, h, b.x0, b.y0, bw, bh) || g_line.empty()) continue;
 		if (!g_text.empty()) g_text.push_back('\n'); g_text += g_line;
 	}
 	if (g_text.empty() && runRec(bgra, w, h, 0, 0, w, h) && !g_line.empty()) g_text = g_line;
-	if (!g_text.empty()) { out.status = OcrStatus::Ok; out.text = toWide(g_text); }
+	if (!g_text.empty()) {
+		out.status = OcrStatus::Ok;
+		int wn = MultiByteToWideChar(CP_UTF8, 0, g_text.data(), (int)g_text.size(), nullptr, 0);
+		if (wn > 0) { out.text.resize((size_t)wn); MultiByteToWideChar(CP_UTF8, 0, g_text.data(), (int)g_text.size(), out.text.data(), wn); }
+	}
 	else out.status = OcrStatus::Empty;
 	freeScratch(); return out;
 }
