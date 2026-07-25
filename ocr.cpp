@@ -35,9 +35,9 @@ struct OrtVal {
 	OrtVal() = default;
 	OrtVal(const OrtApi* api, OrtValue* x) : a(api), v(x) {}
 	OrtVal(const OrtVal&) = delete; OrtVal& operator=(const OrtVal&) = delete;
-	OrtVal(OrtVal&& o) noexcept : a(o.a), v(std::exchange(o.v, nullptr)) { o.a = nullptr; }
+	OrtVal(OrtVal&& o) noexcept : a(o.a), v(std::exchange(o.v, nullptr)) {}
 	OrtVal& operator=(OrtVal&& o) noexcept {
-		if (this != &o) { reset(); a = o.a; v = std::exchange(o.v, nullptr); o.a = nullptr; } return *this;
+		if (this != &o) { reset(); a = o.a; v = std::exchange(o.v, nullptr); } return *this;
 	}
 	void reset() { if (v && a) a->ReleaseValue(v); v = nullptr; a = nullptr; }
 	OrtValue** put() { return &v; } explicit operator bool() const { return v != nullptr; }
@@ -266,33 +266,22 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 	int rh = (std::min)(meta.rh, mh), rw = (std::min)(meta.rw, mw);
 	// 仅 rh×mw 会被访问（x 用 mw 跨度），不必按 mh 分配/清零
 	if (rh <= 0 || rw <= 0 || !prob) return; size_t n = (size_t)rh * mw;
-	if (g_mask.size() != n) g_mask.resize(n); zeroU8(g_vis, n);
+	if (g_mask.size() != n) g_mask.resize(n); if (g_tmp.size() != n) g_tmp.resize(n); zeroU8(g_vis, n);
+	// 阈值 + 水平膨胀融合：滑动窗口，直接写 g_tmp，省去 g_mask 中间写入
 	for (int y = 0; y < rh; ++y) {
-		const float* pr = prob + (size_t)y * mw; uint8_t* mr = g_mask.data() + (size_t)y * mw;
-		for (int x = 0; x < rw; ++x) mr[x] = pr[x] > kDetT;
-	}
-	// 可分 3×3 方形膨胀（kDilate==1 与全核等价）
-	static_assert(kDilate == 1, "only dilate=1 specialized");
-	if (g_tmp.size() != n) g_tmp.resize(n);
-	for (int y = 0; y < rh; ++y) {
-		auto* s = g_mask.data() + (size_t)y * mw; auto* d = g_tmp.data() + (size_t)y * mw;
-		if (rw == 1) { d[0] = s[0]; continue; }
-		d[0] = s[0] | s[1];
-		for (int x = 1; x < rw - 1; ++x) d[x] = s[x - 1] | s[x] | s[x + 1];
-		d[rw - 1] = s[rw - 2] | s[rw - 1];
-	}
-	// 垂直：边界特化，中间无分支
-	auto* md = g_mask.data(); const auto* td = g_tmp.data();
-	if (rh == 1) {
-		for (int x = 0; x < rw; ++x) md[x] = td[x];
-	} else {
-		for (int x = 0; x < rw; ++x) md[x] = td[x] | td[x + mw];
-		for (int y = 1; y < rh - 1; ++y) {
-			auto* d = md + (size_t)y * mw; const auto* c = td + (size_t)y * mw;
-			for (int x = 0; x < rw; ++x) d[x] = c[x - mw] | c[x] | c[x + mw];
+		const float* pr = prob + (size_t)y * mw; auto* d = g_tmp.data() + (size_t)y * mw;
+		uint8_t prev = 0;
+		for (int x = 0; x < rw; ++x) {
+			uint8_t cur = pr[x] > kDetT, nxt = (x + 1 < rw) ? (uint8_t)(pr[x + 1] > kDetT) : 0;
+			d[x] = prev | cur | nxt; prev = cur;
 		}
-		auto* d = md + (size_t)(rh - 1) * mw; const auto* c = td + (size_t)(rh - 1) * mw;
-		for (int x = 0; x < rw; ++x) d[x] = c[x - mw] | c[x];
+	}
+	// 垂直膨胀：边界行自引用（OR 自身 = 无操作），单循环统一处理
+	auto* md = g_mask.data(); const auto* td = g_tmp.data();
+	for (int y = 0; y < rh; ++y) {
+		auto* d = md + (size_t)y * mw; const auto* c = td + (size_t)y * mw;
+		const auto* u = y ? c - mw : c, *b = y < rh - 1 ? c + mw : c;
+		for (int x = 0; x < rw; ++x) d[x] = u[x] | c[x] | b[x];
 	}
 
 	float inv = meta.s > 0.f ? 1.f / meta.s : 1.f;
@@ -365,6 +354,8 @@ OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 		if (!g_text.empty()) g_text.push_back('\n'); g_text += g_line;
 	}
 	if (g_text.empty() && runRec(bgra, w, h, 0, 0, w, h) && !g_line.empty()) g_text = g_line;
-	if (g_text.empty()) { freeScratch(); out.status = OcrStatus::Empty; return out; }
-	out.status = OcrStatus::Ok; out.text = toWide(g_text); freeScratch(); return out;
+	bool ok = !g_text.empty();
+	if (ok) { out.status = OcrStatus::Ok; out.text = toWide(g_text); }
+	else out.status = OcrStatus::Empty;
+	freeScratch(); return out;
 }
