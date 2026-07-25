@@ -32,8 +32,7 @@ void CenterNear(HWND h, int w, int ht) {
 	SetWindowPos(h, HWND_TOPMOST, p.x - w / 2, p.y - ht - Dpi(h, 24), w, ht, SWP_SHOWWINDOW | SWP_NOACTIVATE);
 }
 void ClipText(std::wstring_view t) {
-	if (!OpenClipboard(nullptr)) return;
-	EmptyClipboard();
+	if (!OpenClipboard(nullptr)) return; EmptyClipboard();
 	HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
 	if (!m) { CloseClipboard(); return; }
 	if (void* p = GlobalLock(m)) {
@@ -182,8 +181,7 @@ void Present(HWND h) {
 		BitBlt(hdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
 			gS.back.dc, dirty.left, dirty.top, SRCCOPY);
 	} else BitBlt(hdc, 0, 0, gS.back.w, gS.back.h, gS.back.dc, 0, 0, SRCCOPY);
-	ReleaseDC(h, hdc);
-	gS.has = has; gS.last = has ? sel : RECT{};
+	ReleaseDC(h, hdc); gS.has = has; gS.last = has ? sel : RECT{};
 }
 void Tear() { if (g_sel) { DestroyWindow(g_sel); g_sel = nullptr; } gS.desk.reset(); gS.back.reset(); }
 LRESULT CALLBACK SelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -212,8 +210,7 @@ LRESULT CALLBACK SelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 void StartSel() {
 	if (g_sel) return;
-	POINT cur{}; GetCursorPos(&cur);
-	MONITORINFO mi{ sizeof(mi) };
+	POINT cur{}; GetCursorPos(&cur); MONITORINFO mi{ sizeof(mi) };
 	GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi);
 	const RECT& rc = mi.rcMonitor;
 	int vx = rc.left, vy = rc.top, vw = rc.right - rc.left, vh = rc.bottom - rc.top;
@@ -281,13 +278,13 @@ void RenderOrb(int size) {
 	ReleaseDC(nullptr, scr);
 	std::memset(gO.dib.bits, 0, (size_t)size * size * 4);
 	int cx = size / 2, cy = size / 2, r = size / 2 - Dpi(nullptr, 2);
-	auto* px = gO.dib.px(); float rf = (float)r;
+	auto* px = gO.dib.px(); float rf = (float)r, rOut2 = (rf + .5f) * (rf + .5f);
 	int x0 = (std::max)(0, cx - r - 1), x1 = (std::min)(size, cx + r + 2);
 	int y0 = (std::max)(0, cy - r - 1), y1 = (std::min)(size, cy + r + 2);
 	for (int y = y0; y < y1; ++y)
 		for (int x = x0; x < x1; ++x) {
 			float dx = x + .5f - cx, dy = y + .5f - cy, d2 = dx * dx + dy * dy;
-			if (d2 > (rf + .5f) * (rf + .5f)) continue;
+			if (d2 > rOut2) continue;
 			float d = std::sqrt(d2), a = d <= rf - 1.f ? 1.f : std::clamp(rf + .5f - d, 0.f, 1.f);
 			if (a <= 0.f) continue;
 			float e = std::clamp((rf - d) / rf, 0.f, 1.f);
@@ -330,8 +327,7 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	switch (m) {
 	case WM_LBUTTONDOWN: {
 		gO.drag = true; gO.moved = false; GetCursorPos(&gO.d0);
-		RECT wr; GetWindowRect(h, &wr); gO.w0 = { wr.left, wr.top };
-		SetCapture(h); return 0;
+		RECT wr; GetWindowRect(h, &wr); gO.w0 = { wr.left, wr.top }; SetCapture(h); return 0;
 	}
 	case WM_MOUSEMOVE:
 		if (gO.drag) {
@@ -369,8 +365,7 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 		if (w == kIdleUnload) { KillTimer(h, kIdleUnload); OcrUnload(); }
 		return 0;
 	case WM_DESTROY:
-		KillTimer(h, kIdleUnload);
-		gO.dib.reset(); gO.ready = false; g_orb = nullptr; PostQuitMessage(0); return 0;
+		KillTimer(h, kIdleUnload); gO.dib.reset(); gO.ready = false; g_orb = nullptr; PostQuitMessage(0); return 0;
 	}
 	return DefWindowProcW(h, m, w, l);
 }
