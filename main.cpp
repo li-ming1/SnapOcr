@@ -44,6 +44,10 @@ void ClipText(std::wstring_view t) {
 // 64 位写 alpha 不透明
 void Opaque(uint8_t* d, size_t n) noexcept {
 	auto* p = (uint32_t*)d; size_t c = n / 4;
+	while (c >= 4) {
+		*(uint64_t*)p |= 0xFF000000FF000000ull; *(uint64_t*)(p + 2) |= 0xFF000000FF000000ull;
+		p += 4; c -= 4;
+	}
 	while (c >= 2) { *(uint64_t*)p |= 0xFF000000FF000000ull; p += 2; c -= 2; }
 	if (c) *p |= 0xFF000000u;
 }
@@ -131,10 +135,10 @@ void Dim(const RECT& a) {
 	if (!d || !s) return;
 	const uint8_t* lut = g_dimLut; int st = gS.back.w;
 	for (LONG y = a.top; y < a.bottom; ++y) {
-		auto* dr = d + (size_t)y * st; auto* sr = s + (size_t)y * st;
-		for (LONG x = a.left; x < a.right; ++x) {
-			uint32_t c = sr[x];
-			dr[x] = (c & 0xFF000000u) | ((uint32_t)lut[(c >> 16) & 0xFF] << 16)
+		auto* dr = d + (size_t)y * st + a.left; auto* sr = s + (size_t)y * st + a.left;
+		for (LONG x = a.left; x < a.right; ++x, ++dr, ++sr) {
+			uint32_t c = *sr;
+			*dr = (c & 0xFF000000u) | ((uint32_t)lut[(c >> 16) & 0xFF] << 16)
 				| ((uint32_t)lut[(c >> 8) & 0xFF] << 8) | lut[c & 0xFF];
 		}
 	}
@@ -277,7 +281,8 @@ void RenderOrb(int size) {
 	auto* px = gO.dib.px(); float rf = (float)r, rOut2 = (rf + .5f) * (rf + .5f);
 	int x0 = (std::max)(0, cx - r - 1), x1 = (std::min)(size, cx + r + 2);
 	int y0 = (std::max)(0, cy - r - 1), y1 = (std::min)(size, cy + r + 2);
-	for (int y = y0; y < y1; ++y)
+	for (int y = y0; y < y1; ++y) {
+		auto* row = px + (size_t)y * size * 4;
 		for (int x = x0; x < x1; ++x) {
 			float dx = x + .5f - cx, dy = y + .5f - cy, d2 = dx * dx + dy * dy;
 			if (d2 > rOut2) continue;
@@ -285,10 +290,11 @@ void RenderOrb(int size) {
 			if (a <= 0.f) continue;
 			float e = std::clamp((rf - d) / rf, 0.f, 1.f);
 			unsigned ca = (unsigned)(a * 230.f), cr = (unsigned)(45 + 40 * e), cg = (unsigned)(120 + 50 * e);
-			size_t i = ((size_t)y * size + x) * 4;
-			px[i] = (uint8_t)((220 * ca) / 255); px[i + 1] = (uint8_t)((cg * ca) / 255);
-			px[i + 2] = (uint8_t)((cr * ca) / 255); px[i + 3] = (uint8_t)ca;
+			auto* p = row + x * 4;
+			p[0] = (uint8_t)((220 * ca) / 255); p[1] = (uint8_t)((cg * ca) / 255);
+			p[2] = (uint8_t)((cr * ca) / 255); p[3] = (uint8_t)ca;
 		}
+	}
 	HFONT font = CreateFontW(Dpi(nullptr, 20), 0, 0, 0, FW_BOLD, 0, 0, 0,
 		DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 	Dib text; HDC s2 = GetDC(nullptr); bool ok = text.create(s2, size, size); ReleaseDC(nullptr, s2);
@@ -344,8 +350,7 @@ LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 		return dx * dx + dy * dy <= r * r ? HTCLIENT : HTTRANSPARENT;
 	}
 	case kDone: {
-		auto* r = (OcrResult*)l;
-		if (r) {
+		if (auto* r = (OcrResult*)l) {
 			if ((uint32_t)w == g_gen.load()) { if (r->status == OcrStatus::Ok) ClipText(r->text); OcrToast(r->status); }
 			delete r;
 		}

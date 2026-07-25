@@ -100,12 +100,14 @@ bool loadDict(const wchar_t* path) {
 	BOOL ok = ReadFile(h, raw.data(), (DWORD)raw.size(), &rd, nullptr); CloseHandle(h);
 	if (!ok || !rd) return false; raw.resize(rd);
 	g_dictBlob.clear(); g_dictBlob.reserve(rd + 64); g_dictOff.clear(); g_dictOff.reserve(7000);
-	for (size_t i = 0; i < raw.size();) {
-		size_t j = i; while (j < raw.size() && raw[j] != '\n') ++j;
-		size_t len = j - i; if (len && raw[i + len - 1] == '\r') --len;
+	const char* base = raw.data(); size_t N = raw.size(), i = 0;
+	while (i < N) {
+		const void* nl = std::memchr(base + i, '\n', N - i);
+		size_t j = nl ? (size_t)((const char*)nl - base) : N;
+		size_t len = j - i; if (len && base[i + len - 1] == '\r') --len;
 		g_dictOff.push_back((uint32_t)g_dictBlob.size());
-		if (!len) g_dictBlob.push_back(' '); else g_dictBlob.append(raw.data() + i, len);
-		g_dictBlob.push_back(0); i = j < raw.size() ? j + 1 : j;
+		if (!len) g_dictBlob.push_back(' '); else g_dictBlob.append(base + i, len);
+		g_dictBlob.push_back(0); i = j < N ? j + 1 : j;
 	}
 	return !g_dictOff.empty();
 }
@@ -129,8 +131,7 @@ bool load() {
 	if (!g_api.ort) { unloadSessions(); return false; }
 	OrtStatus* st = g_api.ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "ocr", &g_env);
 	if (st || !g_env) { drop(st); unloadSessions(); return false; }
-	OrtSessionOptions* opts{};
-	st = g_api.ort->CreateSessionOptions(&opts);
+	OrtSessionOptions* opts{}; st = g_api.ort->CreateSessionOptions(&opts);
 	if (st || !opts) { drop(st); unloadSessions(); return false; }
 	// 单线程降峰值 CPU；关 arena/pattern 降空闲
 	g_api.ort->SetIntraOpNumThreads(opts, 1); g_api.ort->SetInterOpNumThreads(opts, 1);
@@ -198,10 +199,11 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 	float sx = (float)bw / recW, sy = (float)bh / kRecH;
 	buildCols(recW, (float)x0, sx, sw); YSamp ys; const Col* cols = g_cols.data();
 	for (int y = 0; y < kRecH; ++y) {
-		ys.set(im, sw, sh, y0 + (y + .5f) * sy - .5f); size_t yo = (size_t)y * recW;
+		ys.set(im, sw, sh, y0 + (y + .5f) * sy - .5f);
+		float *bpo = bp + (size_t)y * recW, *gpo = gp + (size_t)y * recW, *rpo = rp + (size_t)y * recW;
 		for (int x = 0; x < recW; ++x) {
 			float b, g, r; ys.sample(cols[x], b, g, r);
-			size_t i = yo + x; bp[i] = b * kS - 1.f; gp[i] = g * kS - 1.f; rp[i] = r * kS - 1.f;
+			bpo[x] = b * kS - 1.f; gpo[x] = g * kS - 1.f; rpo[x] = r * kS - 1.f;
 		}
 	}
 	return recW;
@@ -209,10 +211,10 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 void ctc(const float* d, int T, int C) {
 	g_line.clear(); if (!d || T <= 0 || C <= 1 || g_dictOff.empty()) return;
 	g_line.reserve((size_t)T); int n = (int)g_dictOff.size(), last = 0;
-	const float* row = d;
-	for (int t = 0; t < T; ++t, row += C) {
+	for (const float* row = d, *end = d + (size_t)T * C; row < end; row += C) {
 		int mi = 0; float mp = row[0];
-		for (int c = 1; c < C; ++c) if (row[c] > mp) { mp = row[c]; mi = c; }
+		const float* p = row + 1;
+		for (int c = 1; c < C; ++c, ++p) if (*p > mp) { mp = *p; mi = c; }
 		if (mi && mi != last && mi <= n) g_line += dictAt(mi - 1); last = mi;
 	}
 }
@@ -250,10 +252,11 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 	}
 	float inv = 1.f / s; buildCols(rw, 0.f, inv, w); YSamp ys; const Col* cols = g_cols.data();
 	for (int y = 0; y < rh; ++y) {
-		ys.set(im, w, h, (y + .5f) * inv - .5f); size_t yo = (size_t)y * tw;
+		ys.set(im, w, h, (y + .5f) * inv - .5f);
+		float *rpo = rP + (size_t)y * tw, *gpo = gP + (size_t)y * tw, *bpo = bP + (size_t)y * tw;
 		for (int x = 0; x < rw; ++x) {
 			float b, g, r; ys.sample(cols[x], b, g, r);
-			size_t i = yo + x; rP[i] = r*rM+rA; gP[i] = g*gM+gA; bP[i] = b*bM+bA;
+			rpo[x] = r*rM+rA; gpo[x] = g*gM+gA; bpo[x] = b*bM+bA;
 		}
 	}
 	return m;
@@ -261,14 +264,14 @@ Meta fillDet(const uint8_t* im, int w, int h) {
 void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int oh) {
 	g_boxes.clear();
 	int rh = (std::min)(meta.rh, mh), rw = (std::min)(meta.rw, mw);
-	if (rh <= 0 || rw <= 0 || !prob) return; size_t n = (size_t)mh * mw;
-	// mask 在 rh×rw 内会被阈值整块覆盖；vis 必须清零
+	// 仅 rh×mw 会被访问（x 用 mw 跨度），不必按 mh 分配/清零
+	if (rh <= 0 || rw <= 0 || !prob) return; size_t n = (size_t)rh * mw;
 	if (g_mask.size() != n) g_mask.resize(n); zeroU8(g_vis, n);
 	for (int y = 0; y < rh; ++y) {
 		const float* pr = prob + (size_t)y * mw; uint8_t* mr = g_mask.data() + (size_t)y * mw;
 		for (int x = 0; x < rw; ++x) mr[x] = pr[x] > kDetT;
 	}
-	// 可分 3×3 方形膨胀（与全核等价，kDilate==1）
+	// 可分 3×3 方形膨胀（kDilate==1 与全核等价）
 	static_assert(kDilate == 1, "only dilate=1 specialized");
 	if (g_tmp.size() != n) g_tmp.resize(n);
 	for (int y = 0; y < rh; ++y) {
@@ -278,18 +281,25 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 		for (int x = 1; x < rw - 1; ++x) d[x] = s[x - 1] | s[x] | s[x + 1];
 		d[rw - 1] = s[rw - 2] | s[rw - 1];
 	}
-	// 仅 rh×rw 会被 BFS 读，整行覆盖无需先清
-	for (int y = 0; y < rh; ++y) {
-		auto* d = g_mask.data() + (size_t)y * mw; const auto* c = g_tmp.data() + (size_t)y * mw;
-		const auto* u = y ? c - mw : c, *dn = y + 1 < rh ? c + mw : c;
-		for (int x = 0; x < rw; ++x) d[x] = c[x] | u[x] | dn[x];
+	// 垂直：边界特化，中间无分支
+	auto* md = g_mask.data(); const auto* td = g_tmp.data();
+	if (rh == 1) {
+		for (int x = 0; x < rw; ++x) md[x] = td[x];
+	} else {
+		for (int x = 0; x < rw; ++x) md[x] = td[x] | td[x + mw];
+		for (int y = 1; y < rh - 1; ++y) {
+			auto* d = md + (size_t)y * mw; const auto* c = td + (size_t)y * mw;
+			for (int x = 0; x < rw; ++x) d[x] = c[x - mw] | c[x] | c[x + mw];
+		}
+		auto* d = md + (size_t)(rh - 1) * mw; const auto* c = td + (size_t)(rh - 1) * mw;
+		for (int x = 0; x < rw; ++x) d[x] = c[x - mw] | c[x];
 	}
 
 	float inv = meta.s > 0.f ? 1.f / meta.s : 1.f;
 	g_q.clear(); g_q.reserve(1024); g_boxes.reserve(32);
 	auto* mask = g_mask.data(); auto* vis = g_vis.data();
 	static constexpr int dx[] = {-1,0,1,-1,1,-1,0,1}, dy[] = {-1,-1,-1,0,0,1,1,1};
-	// 队列打包 (y<<16)|x，避免每步除法（rh/rw ≤960）
+	// 队列 (y<<16)|x，免每步除法
 	for (int y = 0; y < rh; ++y)
 		for (int x = 0; x < rw; ++x) {
 			size_t st = (size_t)y * mw + x;
@@ -297,8 +307,7 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 			int minX = x, maxX = x, minY = y, maxY = y, area = 0; float sc = 0.f;
 			g_q.clear(); g_q.push_back((y << 16) | x); vis[st] = 1;
 			for (size_t qi = 0; qi < g_q.size(); ++qi) {
-				int pk = g_q[qi], cy = pk >> 16, cx = pk & 0xFFFF; ++area;
-				int idx = cy * mw + cx;
+				int pk = g_q[qi], cy = pk >> 16, cx = pk & 0xFFFF, idx = cy * mw + cx; ++area;
 				float p = prob[idx]; if (p > 0.f) sc += p;
 				minX = (std::min)(minX, cx); maxX = (std::max)(maxX, cx);
 				minY = (std::min)(minY, cy); maxY = (std::max)(maxY, cy);
@@ -317,7 +326,6 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 				std::clamp((int)std::ceil((maxX + 1 + px) * inv), 0, ow), std::clamp((int)std::ceil((maxY + 1 + py) * inv), 0, oh) };
 			if (b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2) g_boxes.push_back(b);
 		}
-	// 阅读序插入排序
 	for (size_t i = 1; i < g_boxes.size(); ++i) {
 		Box key = g_boxes[i]; int ky = (key.y0 + key.y1) / 2; size_t j = i;
 		while (j > 0) {
@@ -350,7 +358,7 @@ OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 	if (w <= 0 || h <= 0 || !bgra || bytes < (size_t)w * h * 4) { out.status = OcrStatus::Failed; return out; }
 	Guard lock{ g_mu };
 	if (!load()) { out.status = OcrStatus::Unavailable; return out; }
-	g_text.clear(); detect(bgra, w, h);
+	g_text.clear(); g_text.reserve(256); detect(bgra, w, h);
 	for (auto& b : g_boxes) {
 		int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
 		if (bw < 2 || bh < 2 || !runRec(bgra, w, h, b.x0, b.y0, bw, bh) || g_line.empty()) continue;
