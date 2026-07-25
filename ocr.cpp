@@ -54,8 +54,9 @@ struct Col { int o0, o1; float ix, dx; };
 std::vector<Col> g_cols;
 
 void drop(OrtStatus* s) { if (s && g_api.ort) g_api.ort->ReleaseStatus(s); }
-void freeScratch() {
-	auto z = [](auto& v) { v.clear(); v.shrink_to_fit(); };
+// 识别后仅 clear 复用容量；卸模型时 shrink 降常驻
+void freeScratch(bool hard = false) {
+	auto z = [&](auto& v) { v.clear(); if (hard) v.shrink_to_fit(); };
 	z(g_ten); z(g_mask); z(g_tmp); z(g_vis); z(g_q); z(g_line); z(g_text); z(g_boxes); z(g_cols);
 }
 void zeroU8(std::vector<uint8_t>& v, size_t n) {
@@ -67,7 +68,7 @@ void unloadSessions() {
 		if (g_det) o->ReleaseSession(g_det); if (g_env) o->ReleaseEnv(g_env);
 	}
 	if (g_api.mod) FreeLibrary(g_api.mod);
-	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr; g_ready = false; freeScratch();
+	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr; g_ready = false; freeScratch(true);
 }
 bool exeDir(wchar_t* o, size_t c) {
 	DWORD n = GetModuleFileNameW(nullptr, o, (DWORD)c); if (!n || n >= c) return false;
@@ -208,8 +209,9 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 void ctc(const float* d, int T, int C) {
 	g_line.clear(); if (!d || T <= 0 || C <= 1 || g_dictOff.empty()) return;
 	g_line.reserve((size_t)T); int n = (int)g_dictOff.size(), last = 0;
-	for (int t = 0; t < T; ++t) {
-		const float* row = d + (size_t)t * C; int mi = 0; float mp = row[0];
+	const float* row = d;
+	for (int t = 0; t < T; ++t, row += C) {
+		int mi = 0; float mp = row[0];
 		for (int c = 1; c < C; ++c) if (row[c] > mp) { mp = row[c]; mi = c; }
 		if (mi && mi != last && mi <= n) g_line += dictAt(mi - 1); last = mi;
 	}
@@ -287,14 +289,16 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 	g_q.clear(); g_q.reserve(1024); g_boxes.reserve(32);
 	auto* mask = g_mask.data(); auto* vis = g_vis.data();
 	static constexpr int dx[] = {-1,0,1,-1,1,-1,0,1}, dy[] = {-1,-1,-1,0,0,1,1,1};
+	// 队列打包 (y<<16)|x，避免每步除法（rh/rw ≤960）
 	for (int y = 0; y < rh; ++y)
 		for (int x = 0; x < rw; ++x) {
 			size_t st = (size_t)y * mw + x;
 			if (!mask[st] || vis[st]) continue;
 			int minX = x, maxX = x, minY = y, maxY = y, area = 0; float sc = 0.f;
-			g_q.clear(); g_q.push_back((int)st); vis[st] = 1;
+			g_q.clear(); g_q.push_back((y << 16) | x); vis[st] = 1;
 			for (size_t qi = 0; qi < g_q.size(); ++qi) {
-				int idx = g_q[qi], cy = idx / mw, cx = idx - cy * mw; ++area;
+				int pk = g_q[qi], cy = pk >> 16, cx = pk & 0xFFFF; ++area;
+				int idx = cy * mw + cx;
 				float p = prob[idx]; if (p > 0.f) sc += p;
 				minX = (std::min)(minX, cx); maxX = (std::max)(maxX, cx);
 				minY = (std::min)(minY, cy); maxY = (std::max)(maxY, cy);
@@ -302,7 +306,7 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 					int ny = cy + dy[k], nx = cx + dx[k];
 					if ((unsigned)ny >= (unsigned)rh || (unsigned)nx >= (unsigned)rw) continue;
 					int ni = ny * mw + nx;
-					if (mask[ni] && !vis[ni]) { vis[ni] = 1; g_q.push_back(ni); }
+					if (mask[ni] && !vis[ni]) { vis[ni] = 1; g_q.push_back((ny << 16) | nx); }
 				}
 			}
 			if (area < kMinArea || sc / (std::max)(area, 1) < kBoxT) continue;
