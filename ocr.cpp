@@ -37,8 +37,7 @@ struct OrtVal {
 	OrtVal(const OrtVal&) = delete; OrtVal& operator=(const OrtVal&) = delete;
 	OrtVal(OrtVal&& o) noexcept : a(o.a), v(std::exchange(o.v, nullptr)) { o.a = nullptr; }
 	OrtVal& operator=(OrtVal&& o) noexcept {
-		if (this != &o) { reset(); a = o.a; v = std::exchange(o.v, nullptr); o.a = nullptr; }
-		return *this;
+		if (this != &o) { reset(); a = o.a; v = std::exchange(o.v, nullptr); o.a = nullptr; } return *this;
 	}
 	void reset() { if (v && a) a->ReleaseValue(v); v = nullptr; a = nullptr; }
 	OrtValue** put() { return &v; } explicit operator bool() const { return v != nullptr; }
@@ -71,8 +70,7 @@ void unloadSessions() {
 	g_api = {}; g_env = nullptr; g_det = g_rec = nullptr; g_mem = nullptr; g_ready = false; freeScratch();
 }
 bool exeDir(wchar_t* o, size_t c) {
-	DWORD n = GetModuleFileNameW(nullptr, o, (DWORD)c);
-	if (!n || n >= c) return false;
+	DWORD n = GetModuleFileNameW(nullptr, o, (DWORD)c); if (!n || n >= c) return false;
 	wchar_t* s = wcsrchr(o, L'\\'); if (!s) s = wcsrchr(o, L'/');
 	if (!s) return false; *s = 0; return true;
 }
@@ -139,14 +137,11 @@ bool load() {
 	g_api.ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC);
 	g_api.ort->DisableCpuMemArena(opts); g_api.ort->DisableMemPattern(opts);
 	auto fail = [&](OrtStatus* s) { drop(s); if (opts) g_api.ort->ReleaseSessionOptions(opts); unloadSessions(); return false; };
-	st = g_api.ort->CreateSession(g_env, p[1], opts, &g_det);
-	if (st || !g_det) return fail(st);
+	st = g_api.ort->CreateSession(g_env, p[1], opts, &g_det); if (st || !g_det) return fail(st);
 	st = g_api.ort->CreateSession(g_env, p[2], opts, &g_rec);
-	g_api.ort->ReleaseSessionOptions(opts); opts = nullptr;
-	if (st || !g_rec) return fail(st);
+	g_api.ort->ReleaseSessionOptions(opts); opts = nullptr; if (st || !g_rec) return fail(st);
 	st = g_api.ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &g_mem);
-	if (st || !g_mem) return fail(st);
-	return g_ready = true;
+	if (st || !g_mem) return fail(st); return g_ready = true;
 }
 
 // 行固定 y 的双线性 + 列预计算
@@ -217,11 +212,9 @@ int fillRec(const uint8_t* im, int sw, int sh, int x0, int y0, int bw, int bh) {
 }
 void ctc(const float* d, int T, int C) {
 	g_line.clear(); if (!d || T <= 0 || C <= 1 || g_dictOff.empty()) return;
-	g_line.reserve((size_t)T);
-	int n = (int)g_dictOff.size(), last = 0;
+	g_line.reserve((size_t)T); int n = (int)g_dictOff.size(), last = 0;
 	for (int t = 0; t < T; ++t) {
-		const float* row = d + (size_t)t * C;
-		int mi = 0; float mp = row[0];
+		const float* row = d + (size_t)t * C; int mi = 0; float mp = row[0];
 		for (int c = 1; c < C; ++c) if (row[c] > mp) { mp = row[c]; mi = c; }
 		if (mi && mi != last && mi <= n) g_line += dictAt(mi - 1);
 		last = mi;
@@ -312,7 +305,7 @@ void fromProb(const float* prob, int mh, int mw, const Meta& meta, int ow, int o
 			g_q.clear(); g_q.push_back((int)st); vis[st] = 1;
 			for (size_t qi = 0; qi < g_q.size(); ++qi) {
 				int idx = g_q[qi], cy = idx / mw, cx = idx - cy * mw; ++area;
-				float p = prob[(size_t)cy * mw + cx]; if (p > 0.f) sc += p;
+				float p = prob[idx]; if (p > 0.f) sc += p;
 				minX = (std::min)(minX, cx); maxX = (std::max)(maxX, cx);
 				minY = (std::min)(minY, cy); maxY = (std::max)(maxY, cy);
 				for (int k = 0; k < 8; ++k) {
@@ -347,8 +340,7 @@ bool detect(const uint8_t* im, int w, int h) {
 	const int64_t shape[4] = { 1, 3, meta.th, meta.tw };
 	OrtVal hold; float* od{}; int64_t dims[4]{}; size_t dn{};
 	if (!ortRun(g_det, shape, hold, od, dims, dn) || dn < 4 || dims[2] <= 0 || dims[3] <= 0) return false;
-	fromProb(od, (int)dims[2], (int)dims[3], meta, w, h);
-	return !g_boxes.empty();
+	fromProb(od, (int)dims[2], (int)dims[3], meta, w, h); return !g_boxes.empty();
 }
 
 } // namespace

@@ -262,8 +262,7 @@ struct Orb { bool drag{}, moved{}; POINT d0{}, w0{}; int size{ 52 }; Dib dib; bo
 
 void BlendText(uint8_t* px, const uint8_t* tp, int n) {
 	for (int i = 0, N = n * n; i < N; ++i) {
-		size_t o = (size_t)i * 4;
-		unsigned lum = tp[o] | tp[o + 1] | tp[o + 2];
+		size_t o = (size_t)i * 4; unsigned lum = tp[o] | tp[o + 1] | tp[o + 2];
 		if (!lum || !px[o + 3]) continue;
 		unsigned ta = (std::min)(255u, lum), oa = px[o + 3], inv = 255 - ta, t2 = ta * ta;
 		px[o] = (uint8_t)((t2 + px[o] * inv) / 255);
@@ -319,8 +318,7 @@ void Snap(HWND h) {
 	const RECT& wa = mi.rcWork;
 	if (x + half < wa.left + half) x = wa.left - half + m;
 	else if (x + half > wa.right - half) x = wa.right - half - m;
-	if (y < wa.top + m) y = wa.top + m;
-	else if (y + ht > wa.bottom - m) y = wa.bottom - ht - m;
+	if (y < wa.top + m) y = wa.top + m; else if (y + ht > wa.bottom - m) y = wa.bottom - ht - m;
 	PresentOrb(h, x, y);
 }
 LRESULT CALLBACK OrbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -382,8 +380,7 @@ void CreateOrb() {
 	PresentOrb(g_orb, x, y); ShowWindow(g_orb, SW_SHOWNOACTIVATE);
 }
 bool Reg(HINSTANCE inst) {
-	WNDCLASSEXW wc{ sizeof(wc) };
-	wc.hInstance = inst; wc.hbrBackground = nullptr;
+	WNDCLASSEXW wc{ sizeof(wc) }; wc.hInstance = inst; wc.hbrBackground = nullptr;
 	auto reg = [&](WNDPROC p, const wchar_t* n, HCURSOR c, UINT st) {
 		wc.lpfnWndProc = p; wc.lpszClassName = n; wc.hCursor = c; wc.style = st;
 		return RegisterClassExW(&wc) != 0;
