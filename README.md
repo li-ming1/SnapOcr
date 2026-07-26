@@ -17,7 +17,7 @@
 build.bat
 ```
 
-产物：`x64\Release\SnapOcr.exe`44kb
+产物：`x64\Release\SnapOcr.exe`43kb
 
 ## 运行时文件
 

@@ -332,7 +332,6 @@ OcrResult RecognizeBgra(int w, int h, const uint8_t* bgra, size_t bytes) {
 		if (bw < 2 || bh < 2 || !runRec(bgra, w, h, b.x0, b.y0, bw, bh) || g_line.empty()) continue;
 		if (!g_text.empty()) g_text.push_back('\n'); g_text += g_line;
 	}
-	if (g_text.empty() && runRec(bgra, w, h, 0, 0, w, h) && !g_line.empty()) g_text = g_line;
 	if (!g_text.empty()) {
 		out.status = OcrStatus::Ok;
 		int wn = MultiByteToWideChar(CP_UTF8, 0, g_text.data(), (int)g_text.size(), nullptr, 0);
